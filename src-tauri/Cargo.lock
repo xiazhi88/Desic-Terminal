@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "desic-terminal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
