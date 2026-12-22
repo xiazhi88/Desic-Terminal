@@ -4078,7 +4078,7 @@ pub(crate) fn frontend_log_dir(app: &tauri::AppHandle) -> Result<PathBuf, String
     Ok(dir)
 }
 
-fn diagnostics_dir(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn diagnostics_dir(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = runtime_paths().diagnostics_dir;
     fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     Ok(dir)

@@ -1093,6 +1093,7 @@ export type TradeExecutionGuard = {
   updatedAt: number;
   scopeUncertain: boolean;
   credentialMatches: boolean;
+  yushangRetryAt?: number | null;
 };
 
 export type OrderSpecV2OrderType =
@@ -2681,6 +2682,8 @@ export type AiProfilePerformance = {
   feesUsdt: number;
   fillCount: number;
   windowDays: number;
+  /** Missing or ambiguous close data must never be presented as a final P&L. */
+  yushangPending?: boolean;
 };
 
 export type AiAutomationSummary = {

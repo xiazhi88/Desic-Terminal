@@ -273,6 +273,8 @@ import { SharedChartOrderLineEditDialog, SharedPositionLineTradeDialog } from ".
 import { ChartRiskRewardTradeDialog as SharedChartRiskRewardTradeDialog } from "./ChartRiskRewardTradeDialog";
 import { amendChartOrder, cancelChartOrder, submitRiskRewardChartAction } from "../lib/chartTradeActions";
 import { buildSharedChartOrderLines, buildSharedChartPositionRanges } from "../lib/chartTradeLines";
+import { YushangDiagnostics } from "./YushangDiagnostics";
+import { yushangComplete, yushangMissingSeries } from "../lib/yushangStartup";
 import { ChartWindowPage } from "./ChartWindowPage";
 import { HelpCenter, type HelpTarget } from "./HelpCenter";
 import {
@@ -825,6 +827,8 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
   const [error, setError] = useState<string | null>(null);
   const [proxyOpen, setProxyOpen] = useState(false);
   const [checking, setChecking] = useState(false);
+  const yushangRunning = useRef(false);
+  const [yushangWatchCount, yushangSetWatchCount] = useState<number | null>(null);
   const [assetsSummary, setAssetsSummary] = useState<MarketAssetsSummary | null>(null);
   // 数据根引导：全新安装时先让用户确认数据存放位置，确认前不写任何数据
   const [bootstrapPhase, setBootstrapPhase] = useState<"loading" | "choose" | "migrate" | "finalizing" | "ready" | "failed">("loading");
@@ -925,6 +929,9 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
   }, []);
 
   const runChecks = useCallback(async () => {
+    if (yushangRunning.current) return;
+    yushangRunning.current = true;
+    yushangSetWatchCount(null);
     setChecking(true);
     setError(null);
     setChecks(createInitialChecks(t));
@@ -981,15 +988,12 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
       updateCheck("assets", { status: "running", detail: t("common:startupPreparingAssets") });
       const assets = await syncMarketAssets();
       if (!assets) throw new Error(t("common:startupAssetsFailed"));
-      const watchConfig = await loadWatchlistConfig().catch((error) => {
-        logger.error("startup watchlist config load failed", error);
-        return null;
-      });
+      const watchConfig = await loadWatchlistConfig();
+      if (isTauriRuntime() && !watchConfig) throw new Error(t("common:yushangWatchlistFailed"));
       const watchSymbols = watchConfig?.symbols?.length ? watchConfig.symbols : DEFAULT_WATCHLIST;
-      const cachedAssets = await ensureInstrumentsCache(watchSymbols).catch((error) => {
-        logger.error("startup watchlist instrument cache failed", error, { watchSymbols });
-        return assets;
-      });
+      yushangSetWatchCount(watchSymbols.length);
+      const cachedAssets = await ensureInstrumentsCache(watchSymbols);
+      if (isTauriRuntime() && !cachedAssets) throw new Error(t("common:startupAssetsFailed"));
       setAssetsSummary(cachedAssets ?? assets);
       updateCheck("assets", {
         status: "passed",
@@ -1007,9 +1011,13 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
         let unlistenKline: (() => void) | null = null;
         let klineSummary: Awaited<ReturnType<typeof syncKlineIntegrity>> = null;
         try {
+          const yushangReady = new Set<string>();
           unlistenKline = await listenKlineSync((report) => {
+            if (!watchSymbols.includes(report.symbol) || !KLINE_INTEGRITY_INTERVALS.includes(report.interval)) return;
+            if (yushangComplete(report)) yushangReady.add(report.symbol);
+            else yushangReady.delete(report.symbol);
             const detail = report.progressDetail || report.message;
-            updateCheck("kline", { status: "running", detail: `${report.symbol} ${report.interval}：${detail}` });
+            updateCheck("kline", { status: "running", detail: `${yushangReady.size}/${watchSymbols.length} · ${report.symbol} ${report.interval}：${detail}` });
           }).catch((error) => {
             logger.error("startup kline sync listener failed", error);
             return null;
@@ -1019,9 +1027,13 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
           unlistenKline?.();
         }
         const reports = klineSummary?.reports ?? [];
-        const incomplete = reports.filter((report) => report.status !== "complete" || report.missing > 0 || report.invalid > 0);
+        const incomplete = reports.filter((report) => !yushangComplete(report));
         if (reports.length === 0) {
           throw new Error(t("common:startupCandlesNoResult"));
+        }
+        const yushangAbsent = yushangMissingSeries(watchSymbols, KLINE_INTEGRITY_INTERVALS, reports);
+        if (yushangAbsent.length) {
+          throw new Error(t("common:startupCandlesIncomplete", { detail: yushangAbsent.join(", ") }));
         }
         if (incomplete.length > 0) {
           const sample = incomplete.slice(0, 3).map((report) => `${report.symbol} ${report.interval} ${report.message}`).join("；");
@@ -1044,6 +1056,7 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
       );
       return;
     } finally {
+      yushangRunning.current = false;
       setChecking(false);
     }
   }, [previewFailure, t, updateCheck]);
@@ -1071,7 +1084,7 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
 
   useEffect(() => {
     if (!allRequiredPassed) return;
-    const timer = window.setTimeout(() => onEnter(assetsSummary), 650);
+    const timer = window.setTimeout(() => onEnter(assetsSummary), 0);
     return () => window.clearTimeout(timer);
   }, [allRequiredPassed, assetsSummary, onEnter]);
 
@@ -1161,7 +1174,7 @@ function StartupGate({ onEnter, previewFailure }: { onEnter: (assets?: MarketAss
             <p className="subtitle">{t("common:startupSubtitle")}</p>
             <div className="metrics" aria-label={t("common:startupMetricsAria")}>
               <div className="metric"><strong>{timeState ? fmtDelay(timeState.rttMs) : "--"}</strong><span>{t("common:networkLatency")}</span></div>
-              <div className="metric"><strong>{DEFAULT_WATCHLIST.length}</strong><span>{t("common:marketSymbols")}</span></div>
+              <div className="metric"><strong>{yushangWatchCount ?? "--"}</strong><span>{t("common:marketSymbols")}</span></div>
               <div className="metric"><strong>{t(allRequiredPassed ? "common:startupStateReady" : "common:startupStateLocked")}</strong><span>{t("common:riskStatus")}</span></div>
             </div>
           </div>
@@ -1997,6 +2010,7 @@ function TradingTerminal({
   const [accountBillsArchiveBusy, setAccountBillsArchiveBusy] = useState(false);
   const [accountBillsArchiveImporting, setAccountBillsArchiveImporting] = useState(false);
   const [privateHistoryVersion, setPrivateHistoryVersion] = useState(0);
+  const [yushangCloseRevision, yushangSetCloseRevision] = useState(0);
   const [algoOrdersVersion, setAlgoOrdersVersion] = useState(0);
   const [privateHistoryStatus, setPrivateHistoryStatus] = useState<PrivateHistoryStatusResponse | null>(null);
   const [wsStatus, setWsStatus] = useState("连接中");
@@ -2371,10 +2385,37 @@ function TradingTerminal({
     () => marketAssets ? { ...marketAssets, instruments: enrichedMarketInstruments } : null,
     [enrichedMarketInstruments, marketAssets]
   );
-  const assetMap = useMemo(
-    () => new Map(enrichedMarketInstruments.map((item) => [item.instId, item])),
-    [enrichedMarketInstruments]
-  );
+  const yushangDemo = isTauriRuntime() && accounts.some(yushangItem => yushangItem.id === selectedAccountId && yushangItem.environment === "demo");
+  const [yushangPaperRule, yushangSetPaperRule] = useState<OkxInstrumentSummary | null>(null);
+  useEffect(() => {
+    let yushangActive = true;
+    yushangSetPaperRule(null);
+    if (!yushangDemo) return;
+    const yushangRefreshRule = () => {
+      void invokeDesktop<OkxInstrumentSummary>("yushang_demo_instrument", { yushangInstId: symbol })
+        .then(yushangRule => {
+          if (yushangActive && yushangRule?.instId === symbol) yushangSetPaperRule(yushangRule);
+        })
+        .catch(() => {
+          if (yushangActive) {
+            yushangSetPaperRule(null);
+            logger.warn("demo instrument metadata unavailable", { symbol });
+          }
+        });
+    };
+    yushangRefreshRule();
+    const yushangTimer = window.setInterval(yushangRefreshRule, 15 * 60_000);
+    return () => { yushangActive = false; window.clearInterval(yushangTimer); };
+  }, [symbol, yushangDemo, proxyRevision]);
+  const assetMap = useMemo(() => {
+    const yushangMap = new Map(enrichedMarketInstruments.map((item) => [item.instId, item]));
+    if (yushangDemo && yushangPaperRule?.instId === symbol) {
+      const yushangPublic = yushangMap.get(symbol);
+      yushangMap.set(symbol, { ...yushangPublic, ...yushangPaperRule,
+        iconPath: yushangPublic?.iconPath, iconCached: yushangPublic?.iconCached ?? false });
+    }
+    return yushangMap;
+  }, [enrichedMarketInstruments, symbol, yushangDemo, yushangPaperRule]);
   const currentInstrument = useMemo(() => assetMap.get(symbol), [assetMap, symbol]);
   const marketTickerMap = useMemo(() => new Map(marketTickers.map((item) => [item.instId, item])), [marketTickers]);
   const filteredWatchOptions = useMemo(() => {
@@ -3484,7 +3525,7 @@ function TradingTerminal({
       ? normalizeEditPrice(edit.triggerPrice ?? edit.price)
       : "";
     const nextOrderPrice = line.editKind === "algo-trigger"
-      ? edit.orderPrice === null
+      ? edit.orderPrice === null || (edit.orderPrice === undefined && line.orderPrice === null)
         ? "-1"
         : normalizeEditPrice(edit.orderPrice ?? line.orderPrice ?? 0)
       : "";
@@ -5675,6 +5716,7 @@ function TradingTerminal({
                 )}
               </div>
               <HotBottomPanel
+                yushangCloseFinished={() => yushangSetCloseRevision(yushangValue => yushangValue + 1)}
                 activeTab={activeTab}
                 setActiveTab={setActiveTab}
                 flattenPositionsTargetRef={flattenPositionsTargetRef}
@@ -5748,6 +5790,7 @@ function TradingTerminal({
 
           <aside className="ticket">
             <HotOrderTicket
+              yushangCloseRevision={yushangCloseRevision}
               account={account}
               symbol={symbol}
               flattenPositionsTargetRef={flattenPositionsTargetRef}
@@ -9049,6 +9092,7 @@ function SettingsWorkspacePage({
           {activeTab === "notifications" && <NotificationSettingsPane onNotify={onNotify} />}
           {activeTab === "storage" && (
             <div className="settings-storage-pane">
+              <YushangDiagnostics watchlist={watchlist} />
               {/* 自定义数据目录仅 Windows 支持：其它平台不显示该区块（后端也会拒绝登记与迁移） */}
               {dataRoot?.supported ? (
                 <>
@@ -10795,6 +10839,7 @@ function normalizeTradeCostInput(value: string, options: { max?: number } = {}) 
 
 function formatTradeStepValue(value: number, instrument?: { minSz?: string; lotSz?: string } | null) {
   const decimals = Math.max(decimalPlacesFromStep(instrument?.lotSz), decimalPlacesFromStep(instrument?.minSz));
+  if (decimals === 0) return value.toFixed(0);
   return value.toFixed(decimals).replace(/0+$/, "").replace(/\.$/, "");
 }
 
@@ -10804,7 +10849,9 @@ function normalizeTradePriceInput(value: string | number, instrument?: { tickSz?
   const tick = Number(instrument?.tickSz);
   if (!Number.isFinite(tick) || tick <= 0) return trimFloat(numeric);
   const rounded = Math.round((numeric + Number.EPSILON) / tick) * tick;
+  if (rounded <= 0) return "";
   const decimals = decimalPlacesFromStep(instrument?.tickSz);
+  if (decimals === 0) return rounded.toFixed(0);
   return rounded.toFixed(decimals).replace(/0+$/, "").replace(/\.$/, "");
 }
 
@@ -11361,6 +11408,9 @@ function formatTradeErrorMessage(error: unknown) {
   const parsed = parseClassifiedOkxError(error);
   if (!parsed) return error instanceof Error ? error.message : String(error);
   const category = formatOkxErrorCategory(parsed.category);
+  if (parsed.code === "51169" || parsed.code === "51023") {
+    return i18n.t("trading:yushangNoPosition", { code: parsed.code });
+  }
   const retryText = parsed.retryable ? "可稍后重试" : "请先修正后再提交";
   const parts = [
     `${category}：${parsed.userMessage || parsed.message || "OKX 返回错误"}`,
@@ -11866,6 +11916,7 @@ function InstrumentOperationTabAction({
 }
 
 function OrderTicket({
+  yushangCloseRevision,
   account,
   symbol,
   flattenPositionsTargetRef,
@@ -11886,6 +11937,7 @@ function OrderTicket({
   onOpenAccountManager,
   onChartTradeConfigChange
 }: {
+  yushangCloseRevision: number;
   account?: AccountSummary;
   symbol: string;
   flattenPositionsTargetRef: MutableRefObject<HTMLDivElement | null>;
@@ -11975,6 +12027,13 @@ function OrderTicket({
   const instrumentOperationLocksOrderEntry = instrumentOperationRestoreStatus !== "ready"
     || currentInstrumentOperations.some(instrumentOperationLocksTrading);
   const tradeExecutionGuardBlocksOpen = tradeExecutionGuardStatus !== "ready" || tradeExecutionGuards.length > 0;
+  const yushangGuard = tradeExecutionGuards[0];
+  const yushangWaiting = tradeExecutionGuards.length > 0 && tradeExecutionGuards.every(yushangItem => (yushangItem.yushangRetryAt ?? 0) > Date.now());
+  const yushangGuardMessage = yushangWaiting
+    ? t("trading:yushangRecheckAt", { time: formatLocalizedDate(Math.min(...tradeExecutionGuards.map(yushangItem => yushangItem.yushangRetryAt ?? 0)), {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false}) })
+    : yushangGuard?.executionKey.startsWith("user-close-position:") && !yushangGuard.scopeUncertain && yushangGuard.credentialMatches && yushangGuard.status === "unknown"
+      ? t("trading:yushangCheckClose")
+      : yushangGuard ? `${yushangGuard.action} · ${yushangGuard.status} · ${formatUiErrorMessage(yushangGuard.message)}` : t("trading:yushangGuardFailed");
   const refreshTradeExecutionGuards = useCallback(async (showLoading = false) => {
     const requestSeq = ++tradeExecutionGuardSeqRef.current;
     if (!account || !isTauriRuntime()) {
@@ -12019,7 +12078,7 @@ function OrderTicket({
         title: guards.length === 0 ? "未决委托已完成对账" : "仍有委托状态不明",
         message: guards.length === 0
           ? `${symbol} 当前没有未完成的交易执行。`
-          : guards.map((guard) => `${guard.executionKey}(${guard.status})`).join("；"),
+          : guards.map((guard) => `${guard.instId} · ${formatUiErrorMessage(guard.message)}`).join("；"),
       });
     } catch (error) {
       if (requestSeq !== tradeExecutionGuardSeqRef.current) return;
@@ -12065,7 +12124,7 @@ function OrderTicket({
   }, [t, tradeScopeKey]);
   useEffect(() => {
     void refreshTradeExecutionGuards(true);
-  }, [refreshTradeExecutionGuards]);
+  }, [refreshTradeExecutionGuards, yushangCloseRevision]);
   useEffect(() => {
     if (tradeExecutionGuardStatus !== "ready" || tradeExecutionGuards.length === 0) return;
     const timer = window.setInterval(() => void refreshTradeExecutionGuards(), 3_000);
@@ -13266,16 +13325,14 @@ function OrderTicket({
             <div className="trade-execution-guard" role="status">
               <span>未决执行</span>
               <strong>{tradeExecutionGuards.length > 0 ? `${tradeExecutionGuards.length} 项` : "读取失败"}</strong>
-              <small title={tradeExecutionGuards[0]?.message}>
-                {tradeExecutionGuards[0]
-                  ? `${tradeExecutionGuards[0].action} · ${tradeExecutionGuards[0].status} · ${tradeExecutionGuards[0].message}`
-                  : "无法确认当前合约是否存在未完成交易执行"}
+              <small title={yushangGuard ? `${yushangGuardMessage} · ${formatUiErrorMessage(yushangGuard.message)}` : yushangGuardMessage}>
+                {yushangGuardMessage}
               </small>
               <button
                 type="button"
                 aria-label="重新对账未决交易执行"
-                title="按稳定客户端订单 ID 重新执行只读对账"
-                disabled={tradeExecutionGuardStatus === "loading"}
+                title={yushangWaiting ? yushangGuardMessage : t("trading:yushangReadOnlyCheck")}
+                disabled={tradeExecutionGuardStatus === "loading" || yushangWaiting}
                 onClick={() => void reconcileCurrentTradeExecutionGuards()}
               >
                 <RefreshCw size={12} />
@@ -13366,6 +13423,7 @@ function formatOpportunityDirection(item: Pick<TradeOpportunity, "direction" | "
 type PendingOrdersView = "limitMarket" | "advancedLimit" | "takeProfitStopLoss" | "trailing" | "planned" | "other";
 
 function BottomPanel({
+  yushangCloseFinished,
   activeTab,
   setActiveTab,
   flattenPositionsTargetRef,
@@ -13403,6 +13461,7 @@ function BottomPanel({
   onAmendPendingOrder,
   onSelectInstrument
 }: {
+  yushangCloseFinished: () => void;
   activeTab: string;
   setActiveTab: (tab: string) => void;
   flattenPositionsTargetRef: MutableRefObject<HTMLDivElement | null>;
@@ -14208,11 +14267,15 @@ function BottomPanel({
             })
               .then((result) => {
                 onNotify({ kind: "trade", title: t("trading:marketCloseSubmitted"), message: `${target.instId} ${result?.ordId || result?.clOrdId || ""}` });
-                void onRefreshAccount();
               })
               .catch((error) => {
                 logger.error("close position failed", error);
                 onNotify({ kind: "error", title: t("trading:marketCloseFailed"), message: formatTradeErrorMessage(error) });
+              })
+              .finally(() => {
+                yushangCloseFinished();
+                onRefreshAlgoOrders();
+                void onRefreshAccount().catch(() => logger.warn("position refresh after close failed"));
               });
           }}
         />

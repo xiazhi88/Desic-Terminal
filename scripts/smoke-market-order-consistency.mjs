@@ -44,6 +44,8 @@ async function main() {
   }));
   await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
   await page.waitForSelector(".terminal .workspace", { timeout: 30_000 });
+  // The initial workspace is AI Research. Open the trading chart before asserting on it.
+  await page.locator('[data-workspace="terminal"]').click();
   await page.waitForFunction(() => Number(document.querySelector(".chart-wrap")?.getAttribute("data-candle-count") || 0) > 0, null, { timeout: 10_000 });
 
   const storeResult = await page.evaluate(async () => {
@@ -221,8 +223,9 @@ async function main() {
   const entryRow = strategyRows.filter({ hasText: "ETH-USDT-SWAP" });
   assert(await stopLossRow.getAttribute("data-trigger-purpose") === "stopLoss", `protective close was not classified as stop loss: ${await stopLossRow.innerText()}`);
   assert(await entryRow.getAttribute("data-trigger-purpose") === "entry", `entry trigger was not classified as entry: ${await entryRow.innerText()}`);
-  const stopLossCells = await stopLossRow.locator(":scope > span").allTextContents();
-  const entryCells = await entryRow.locator(":scope > span").allTextContents();
+  // SymbolLabel is a button when the contract is selectable; it is still column zero.
+  const stopLossCells = await stopLossRow.locator(":scope > *").allTextContents();
+  const entryCells = await entryRow.locator(":scope > *").allTextContents();
   assert(stopLossCells[4]?.trim().startsWith("--") && stopLossCells[5]?.includes("63,100") && stopLossCells[5]?.includes("止损") && stopLossCells[5]?.includes("市价"),
     `protective close trigger rendered in the wrong strategy-price field: ${JSON.stringify(stopLossCells)}`);
   assert(entryCells[4]?.includes("1,912.5") && entryCells[5]?.includes("市价") && !entryCells[4]?.includes("止盈") && !entryCells[5]?.includes("止损"),

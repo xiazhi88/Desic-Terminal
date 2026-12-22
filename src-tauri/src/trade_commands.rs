@@ -1,5 +1,17 @@
 use super::*;
 
+mod yushang_amend_rules;
+mod yushang_amend_submit;
+mod yushang_amend_target;
+mod yushang_close_reconciliation;
+use crate::trade_support::yushang_trade_instrument;
+use yushang_close_reconciliation::{
+    yushang_check_close, yushang_finish_no_position, yushang_no_position, YUSHANG_CLOSE_PATH,
+};
+use yushang_amend_rules::*;
+use yushang_amend_submit::*;
+use yushang_amend_target::*;
+
 struct AccountMutationLeaseGuard<'a> {
     app: &'a tauri::AppHandle,
     lease: AccountMutationLease,
@@ -254,7 +266,7 @@ async fn normalize_systematic_profile_prices(
     {
         return Ok(());
     }
-    let instrument = fetch_instrument(app, &request.inst_id).await?;
+    let instrument = yushang_trade_instrument(app, &request.inst_id, &request.environment).await?;
     let tick_size = instrument.tick_sz.trim();
     if tick_size.is_empty() {
         return Err(format!(
@@ -797,6 +809,8 @@ async fn place_systematic_profile_post_fill_take_profit(
                         ord_id: (!existing.ord_id.trim().is_empty()).then_some(existing.ord_id),
                         cl_ord_id: (!existing.cl_ord_id.trim().is_empty())
                             .then_some(existing.cl_ord_id),
+                        yushang_algo_id: None,
+                        yushang_algo_cl_ord_id: None,
                         new_size: Some(trim_float(submit_quantity)),
                         new_price: None,
                         confirmed_live: Some(true),
@@ -1371,7 +1385,7 @@ pub async fn okx_place_order(
     bind_ai_place_order_to_opportunity(&app, &account, &mut request)?;
     bind_manual_order_identity(&account, &mut request)?;
     let account_ready_ms = submit_started.elapsed().as_millis() as i64;
-    let instrument = fetch_instrument(&app, &request.inst_id).await?;
+    let instrument = yushang_trade_instrument(&app, &request.inst_id, &account.environment).await?;
     let instrument_ready_ms = submit_started.elapsed().as_millis() as i64;
     let (config, account_config_cache_hit) =
         cached_okx_account_config(runtime.inner(), &account).await?;
@@ -1884,12 +1898,18 @@ pub async fn okx_place_order(
     let before_ws_ms = submit_started.elapsed().as_millis() as i64;
     let ws_started = Instant::now();
     let ws_response = send_private_trade_command(runtime.inner(), &account, ws_payload).await;
+    let yushang_manual_close = request.ticket_mode == "close"
+        && request.execution_leg.as_deref() == Some("close-position")
+        && execution_lease.execution_key.starts_with("user-close-position:");
+    let yushang_rejection = ws_response.as_ref().err().filter(|_| yushang_manual_close)
+        .and_then(|yushang_msg| yushang_close_reconciliation::yushang_ws_close_rejection(yushang_msg, &cl_ord_id));
     let ws_roundtrip_ms = ws_started.elapsed().as_millis() as i64;
     let mut ws_error: Option<String> = None;
     let mut fallback_reconcile_ms: Option<i64> = None;
     let mut fallback_rest_submit_ms: Option<i64> = None;
-    let (result, transport_hint) = match ws_response {
-        Ok(value) => {
+    let (result, transport_hint) = match (ws_response, yushang_rejection) {
+        (Err(_), Some(yushang_result)) => (yushang_result, "ws"),
+        (Ok(value), _) => {
             let data = value
                 .get("data")
                 .and_then(|item| item.as_array())
@@ -1901,7 +1921,7 @@ pub async fn okx_place_order(
                 "ws",
             )
         }
-        Err(ws_err) => {
+        (Err(ws_err), None) => {
             ws_error = Some(ws_err.clone());
             let reconcile_started = Instant::now();
             let reconcile_result = reconcile_order_by_client_id_with_retry(
@@ -2006,6 +2026,11 @@ pub async fn okx_place_order(
                     complete_ai_opportunity_order(&app, &request, &response, false)?;
                     return Ok(response);
                 }
+                Ok(None) if yushang_manual_close && !yushang_ws_not_sent(&ws_err) => {
+                    let yushang_reason = "平仓请求未收到明确回执，按原编号暂未查到委托；请重新对账，不要重复平仓";
+                    finish_trade_execution(&app, &execution_lease, "unknown", None, None, Some(yushang_reason))?;
+                    return Err(yushang_reason.to_owned());
+                }
                 Ok(None) => {}
                 Err(reconcile_err) => {
                     let error =
@@ -2075,6 +2100,13 @@ pub async fn okx_place_order(
         }
     };
     if result.s_code != "0" {
+        if yushang_manual_close && (yushang_uncertain_amend_code(&result.s_code)
+            || (!result.cl_ord_id.is_empty() && result.cl_ord_id != cl_ord_id)
+            || !result.ord_id.is_empty()) {
+            let yushang_error = "平仓回执未确认或订单身份冲突，请先核对原单，未提交备用全平";
+            finish_trade_execution(&app, &execution_lease, "unknown", None, None, Some(yushang_error))?;
+            return Err(yushang_error.into());
+        }
         if is_duplicate_client_order_error(&result.s_code, &result.s_msg) {
             let error = format!(
                 "OKX 返回重复 clOrdId，订单结果需要按稳定 ID 对账：{}",
@@ -2779,10 +2811,11 @@ pub struct TradeExecutionGuard {
     updated_at: i64,
     scope_uncertain: bool,
     credential_matches: bool,
+    yushang_retry_at: Option<i64>,
 }
 
 const UNRESOLVED_TRADE_EXECUTION_GUARDS_SQL: &str =
-    "SELECT execution_key,operation,status,request_json,error,updated_at,credential_fingerprint
+    "SELECT execution_key,operation,status,request_json,error,updated_at,credential_fingerprint,lease_expires_at
      FROM trade_execution_attempts
      WHERE account_id=?1
        AND CASE WHEN lower(environment) IN ('demo','simulated') THEN 'demo' ELSE 'live' END=?2
@@ -2840,6 +2873,7 @@ fn unresolved_trade_execution_guards_for_scope_with_conn(
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             },
         )
@@ -2856,6 +2890,7 @@ fn unresolved_trade_execution_guards_for_scope_with_conn(
         error,
         updated_at,
         credential_fingerprint,
+        yushang_expiry,
     ) in rows
     {
         if excluding_execution_key.is_some_and(|excluded| excluded == execution_key) {
@@ -2891,7 +2926,11 @@ fn unresolved_trade_execution_guards_for_scope_with_conn(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let credential_matches = execution_credential_matches(&credential_fingerprint, account);
-        let mut message = error.unwrap_or_else(|| "执行结果尚未完成对账".to_string());
+        let mut message = if error.as_deref().is_some_and(yushang_no_position) {
+            "OKX 51023：未找到可平仓位，需核对原单与持仓；请勿重复平仓。".into()
+        } else {
+            error.unwrap_or_else(|| "执行结果尚未完成对账".to_string())
+        };
         if scope_uncertain {
             message = format!("执行快照无法确认交易品种；{message}");
         }
@@ -2899,6 +2938,7 @@ fn unresolved_trade_execution_guards_for_scope_with_conn(
             message = format!("账号凭据已变化或旧记录未绑定凭据；{message}");
         }
         guards.push(TradeExecutionGuard {
+            yushang_retry_at: (yushang_expiry > 0 && matches!(status.as_str(), "unknown" | "reconciling" | "submitting")).then_some(yushang_expiry),
             execution_key,
             operation,
             status,
@@ -3114,6 +3154,9 @@ fn reserve_trade_execution(
         transaction.commit().map_err(|err| err.to_string())?;
         return Ok(ExecutionReservation::Existing(response));
     }
+    if execution_key.starts_with("user-close-position:") {
+        return Err("市价全平执行已存在，请先核对原单；不重发平仓请求".to_owned());
+    }
     if status == "confirmed_missing" {
         let resumed = transaction
             .execute(
@@ -3178,7 +3221,7 @@ pub(crate) async fn recover_pending_trade_executions(
         let mut stmt = conn
             .prepare(
                 "SELECT e.execution_key,e.account_id,e.environment,e.credential_fingerprint,
-                        e.client_order_id,e.request_json,e.status,e.response_json,e.opportunity_id
+                        e.client_order_id,e.request_json,e.status,e.response_json,e.opportunity_id,e.error
                  FROM trade_execution_attempts e
                  LEFT JOIN trade_opportunities o ON o.id=e.opportunity_id
                  WHERE e.operation='place_order' AND (
@@ -3200,6 +3243,7 @@ pub(crate) async fn recover_pending_trade_executions(
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(|err| err.to_string())?
@@ -3222,6 +3266,7 @@ pub(crate) async fn recover_pending_trade_executions(
         status,
         response_json,
         opportunity_id,
+        yushang_previous_error,
     ) in attempts
     {
         if status == "accepted" {
@@ -3359,14 +3404,16 @@ pub(crate) async fn recover_pending_trade_executions(
             continue;
         }
         let is_algo = is_algo_order_type(&request.order_type);
-        match reconcile_order_by_client_id_with_retry(
-            &account,
-            &request.inst_id,
-            &client_order_id,
-            is_algo,
-        )
-        .await
-        {
+        let yushang_manual_close = execution_key.starts_with("user-close-position:");
+        let yushang_lookup = if yushang_manual_close {
+            yushang_check_close(
+                app, &account, &request, &execution_key, &client_order_id,
+                yushang_previous_error.as_deref().is_some_and(yushang_no_position),
+            ).await
+        } else {
+            reconcile_order_by_client_id_with_retry(&account, &request.inst_id, &client_order_id, is_algo).await
+        };
+        match yushang_lookup {
             Ok(Some(order)) => {
                 let (fallback_side, fallback_pos_side, fallback_reduce_only) =
                     recovery_action_defaults(&request.action);
@@ -3409,6 +3456,13 @@ pub(crate) async fn recover_pending_trade_executions(
                 }
                 recovered = recovered.saturating_add(1);
             }
+            Ok(None) if yushang_manual_close => {
+                // Never put a completed manual close back into the resubmittable state.
+                let yushang_reason = yushang_previous_error.as_deref().filter(|yushang_error| yushang_no_position(yushang_error))
+                    .unwrap_or("对账未查到本次平仓委托，目标方向已空；不重放平仓");
+                finish_trade_execution(app, &lease, "rejected", None, None, Some(yushang_reason))?;
+                confirmed_missing = confirmed_missing.saturating_add(1);
+            }
             Ok(None) => {
                 let now = now_ms();
                 finish_trade_execution(
@@ -3437,7 +3491,9 @@ pub(crate) async fn recover_pending_trade_executions(
                     "unknown",
                     None,
                     None,
-                    Some(&format!("重启对账仍不明确：{err}")),
+                    Some(yushang_previous_error.as_deref()
+                        .filter(|yushang_error| yushang_manual_close && yushang_no_position(yushang_error))
+                        .unwrap_or(&format!("重启对账仍不明确：{err}"))),
                 )?;
                 unknown = unknown.saturating_add(1);
             }
@@ -3590,21 +3646,50 @@ async fn recover_pending_amend_executions(
             unknown = unknown.saturating_add(1);
             continue;
         }
-        match reconcile_amend_order_with_retry(&account, &request).await {
+        let yushang_guard = if yushang_has_strategy_identity(request.ord_id.as_deref(), request.cl_ord_id.as_deref(),
+            request.yushang_algo_id.as_deref(), request.yushang_algo_cl_ord_id.as_deref()) {
+            Err(YUSHANG_AMEND_STRATEGY_GUIDANCE.to_string())
+        } else {
+            open_database(app).and_then(|yushang_conn| yushang_check_amend_identity(None, &yushang_conn, &account.id, &account.environment,
+                &request.inst_id, request.ord_id.as_deref(), request.cl_ord_id.as_deref()))
+        };
+        if let Err(yushang_err) = yushang_guard {
+            let yushang_status = if yushang_err == YUSHANG_AMEND_STRATEGY_GUIDANCE { "blocked" } else { "unknown" };
+            finish_amend_execution(app, &lease, yushang_status, None, Some(&yushang_err))?;
+            yushang_amend_audit(app, &account, &request, None, "startup_reconciliation", yushang_status,
+                None, None, Some(&yushang_err));
+            if yushang_status == "blocked" { rejected += 1; } else { unknown += 1; }
+            continue;
+        }
+        match reconcile_amend_order_with_retry(app, &lease, &account, &request).await {
             Ok(Some(order)) if amend_matches_order(&request, &order) => {
                 let result = reconciled_amend_result(&order, "重启后对账确认改单已经生效");
                 finish_amend_execution(app, &lease, "accepted", Some(&result), None)?;
+                yushang_amend_audit(app, &account, &request, None, "startup_reconciliation", "accepted",
+                    Some(&result), Some("0"), None);
                 accepted = accepted.saturating_add(1);
             }
+            Ok(Some(order)) if yushang_is_terminal_order(&order.state) || yushang_validate_amend_order_target(&request, &order).is_err() => {
+                let (yushang_status, yushang_error) = match yushang_validate_amend_order_target(&request, &order) {
+                    Err(yushang_error) => ("blocked", yushang_error),
+                    Ok(()) => ("rejected", format!("重启后订单已终态（{}），修改参数未获对账确认，未重放", order.state)),
+                };
+                finish_amend_execution(app, &lease, yushang_status, None, Some(&yushang_error))?;
+                yushang_amend_audit(app, &account, &request, None, "startup_reconciliation", yushang_status,
+                    None, None, Some(&yushang_error));
+                rejected = rejected.saturating_add(1);
+            }
             Ok(Some(_)) => {
+                // A later amendment can also change these fields. Do not treat a
+                // mismatch as proof this request never reached the exchange.
                 finish_amend_execution(
                     app,
                     &lease,
-                    "confirmed_not_applied",
+                    "unknown",
                     None,
-                    Some("多次对账确认当前订单参数不匹配；不自动重放旧改单，允许 Agent 重新决策后显式重提"),
+                    Some("多次对账未确认新参数；不重放旧改单，请重新核对当前订单"),
                 )?;
-                rejected = rejected.saturating_add(1);
+                unknown = unknown.saturating_add(1);
             }
             Ok(None) => {
                 finish_amend_execution(
@@ -4071,6 +4156,8 @@ async fn recover_pending_amend_algo_executions(
 }
 
 async fn reconcile_amend_order_with_retry(
+    yushang_app: &tauri::AppHandle,
+    yushang_lease: &NormalExecutionLease,
     account: &LocalAccount,
     request: &AmendOrderRequest,
 ) -> Result<Option<OkxPendingOrder>, String> {
@@ -4079,18 +4166,22 @@ async fn reconcile_amend_order_with_retry(
         if delay_ms > 0 {
             sleep(Duration::from_millis(delay_ms)).await;
         }
+        let yushang_stored = yushang_renew_amend(yushang_app, yushang_lease, account, None)?;
+        let yushang_target = yushang_recovery_target(request.ord_id.as_deref(), yushang_stored.as_deref())?;
         match reconcile_order(
             account,
             &request.inst_id,
-            request.ord_id.as_deref(),
+            Some(yushang_target),
             request.cl_ord_id.as_deref(),
             false,
         )
         .await
         {
-            Ok(Some(order)) if amend_matches_order(request, &order) => return Ok(Some(order)),
+            Ok(Some(order)) if amend_matches_order(request, &order)
+                || yushang_is_terminal_order(&order.state)
+                || yushang_validate_amend_order_target(request, &order).is_err() => return Ok(Some(order)),
             Ok(Some(order)) => last_order = Some(order),
-            Ok(None) => {}
+            Ok(None) => last_order = None,
             Err(err) => return Err(err),
         }
     }
@@ -4209,7 +4300,9 @@ fn claim_normal_execution_lease_with_conn(
 ) -> Result<bool, String> {
     conn.execute(
         "UPDATE trade_execution_attempts
-         SET status='reconciling',owner_token=?3,lease_expires_at=?5,error=NULL,updated_at=?4
+         SET status='reconciling',owner_token=?3,lease_expires_at=?5,
+             error=CASE WHEN operation='place_order' AND execution_key LIKE 'user-close-position:%' THEN error END,
+             updated_at=?4
          WHERE execution_key=?1 AND operation=?2
            AND status IN ('submitting','reconciling','unknown')
            AND lease_expires_at<=?4",
@@ -5266,7 +5359,7 @@ pub async fn okx_cancel_order(
         cl_ord_id: cancel_target.cl_ord_id,
     };
     let ws_request_id = format!("cxl{}", now_ms());
-    let instrument = fetch_instrument(&app, &request.inst_id).await?;
+    let instrument = yushang_trade_instrument(&app, &request.inst_id, &account.environment).await?;
     let instrument_ready_ms = cancel_started.elapsed().as_millis() as i64;
     let ws_body = okx_ws_trade_body(&body, &instrument, "撤单")?;
     let ws_payload = json!({
@@ -5449,6 +5542,10 @@ pub struct AmendOrderRequest {
     inst_id: String,
     ord_id: Option<String>,
     cl_ord_id: Option<String>,
+    #[serde(rename = "algoId", skip_serializing_if = "Option::is_none")]
+    yushang_algo_id: Option<String>,
+    #[serde(rename = "algoClOrdId", alias = "algoClientOrderId", skip_serializing_if = "Option::is_none")]
+    yushang_algo_cl_ord_id: Option<String>,
     new_size: Option<String>,
     new_price: Option<String>,
     confirmed_live: Option<bool>,
@@ -5487,6 +5584,15 @@ pub async fn okx_amend_order(
     }
     let account = load_local_account_secret(&app, request.account_id.as_deref())?;
     ensure_account_snapshot_current(&app, &account)?;
+    if normalize_environment(&account.environment) != normalize_environment(&request.environment) {
+        return Err("改单账号环境不一致，未提交".into());
+    }
+    if yushang_has_strategy_identity(request.ord_id.as_deref(), request.cl_ord_id.as_deref(),
+        request.yushang_algo_id.as_deref(), request.yushang_algo_cl_ord_id.as_deref()) {
+        yushang_amend_audit(&app, &account, &request, None, "identity_guard", "blocked",
+            None, None, Some(YUSHANG_AMEND_STRATEGY_GUIDANCE));
+        return Err(YUSHANG_AMEND_STRATEGY_GUIDANCE.to_string());
+    }
     ensure_trade_account(&account, &request.environment).await?;
     let operator = normalize_trade_operator(request.operator.as_ref());
     if operator == "ai" && request.reason.as_deref().unwrap_or("").trim().is_empty() {
@@ -5582,7 +5688,7 @@ pub async fn okx_amend_order(
             .clone()
             .filter(|value| !value.trim().is_empty()),
     };
-    let instrument = fetch_instrument(&app, &request.inst_id).await?;
+    let instrument = yushang_trade_instrument(&app, &request.inst_id, &account.environment).await?;
     let _trade_mutation_guard = if increases_risk {
         let guard = TRADE_MUTATION_LOCK.lock().await;
         let unresolved = unresolved_trade_execution_guards_for_scope(
@@ -5607,190 +5713,29 @@ pub async fn okx_amend_order(
     } else {
         None
     };
-    let reservation = reserve_amend_execution(&app, &account, &request, increases_risk)?;
-    let execution_lease = match reservation {
-        ExecutionReservation::New(lease) => lease,
-        ExecutionReservation::Existing(response) => return Ok(response),
-        ExecutionReservation::Reconcile(lease) => {
-            match reconcile_order(
-                &account,
-                &request.inst_id,
-                request.ord_id.as_deref(),
-                request.cl_ord_id.as_deref(),
-                false,
-            )
-            .await
-            {
-                Ok(Some(order)) if amend_matches_order(&request, &order) => {
-                    let result =
-                        reconciled_amend_result(&order, "已通过 OKX 对账确认改单生效，未重复提交");
-                    finish_amend_execution(&app, &lease, "accepted", Some(&result), None)?;
-                    return Ok(result);
-                }
-                Ok(Some(_)) => {
-                    resume_trade_execution_after_reconciliation(&app, &lease)?;
-                }
-                Ok(None) => {
-                    let error = "原订单已不存在，无法安全重试改单".to_string();
-                    finish_amend_execution(&app, &lease, "rejected", None, Some(&error))?;
-                    return Err(error);
-                }
-                Err(err) => {
-                    finish_amend_execution(&app, &lease, "unknown", None, Some(&err))?;
-                    return Err(format!("无法确认上次改单是否生效，已阻止重复提交：{err}"));
-                }
-            }
-            lease
-        }
-    };
-    let ws_request_id = format!("amd{}", now_ms());
-    let ws_body = okx_ws_trade_body(&body, &instrument, "改单")?;
-    let ws_payload = json!({
-        "id": ws_request_id,
-        "op": "amend-order",
-        "args": [ws_body]
-    });
-    let ws_response = send_private_trade_command(runtime.inner(), &account, ws_payload).await;
-    let (result, transport_hint) = match ws_response {
-        Ok(value) => {
-            let data = value
-                .get("data")
-                .and_then(|item| item.as_array())
-                .and_then(|items| items.first())
-                .ok_or_else(|| "OKX WS 改单返回为空".to_string())?;
-            (
-                serde_json::from_value::<OkxOrderResult>(data.clone())
-                    .map_err(|err| err.to_string())?,
-                "ws",
-            )
-        }
-        Err(ws_err) => {
-            match reconcile_order(
-                &account,
-                &request.inst_id,
-                request.ord_id.as_deref(),
-                request.cl_ord_id.as_deref(),
-                false,
-            )
-            .await
-            {
-                Ok(Some(order)) if amend_matches_order(&request, &order) => {
-                    let result = reconciled_amend_result(
-                        &order,
-                        "WS 响应不明确，已通过 OKX 对账确认改单生效",
-                    );
-                    finish_amend_execution(
-                        &app,
-                        &execution_lease,
-                        "accepted",
-                        Some(&result),
-                        None,
-                    )?;
-                    return Ok(result);
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    let error = format!("WS 改单结果不明确，且对账确认原订单已不存在：{ws_err}");
-                    finish_amend_execution(&app, &execution_lease, "rejected", None, Some(&error))?;
-                    return Err(error);
-                }
-                Err(reconcile_err) => {
-                    let error =
-                        format!("WS 改单结果不明确且 OKX 对账失败：{ws_err}；{reconcile_err}");
-                    finish_amend_execution(&app, &execution_lease, "unknown", None, Some(&error))?;
-                    return Err(error);
-                }
-            }
-            let envelope = match okx_private_post::<OkxOrderResult, _>(
-                &account,
-                "/api/v5/trade/amend-order",
-                &body,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(err) => {
-                    finish_amend_execution(&app, &execution_lease, "unknown", None, Some(&err))?;
-                    return Err(err);
-                }
-            };
-            (
-                envelope
-                    .data
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| "OKX 改单返回为空".to_string())?,
-                "rest_fallback",
-            )
-        }
-    };
-    if result.s_code != "0" {
-        finish_amend_execution(
-            &app,
-            &execution_lease,
-            "rejected",
-            Some(&result),
-            Some(&result.s_msg),
-        )?;
-        audit_trade_event(
-            &app,
-            &account,
-            &request.inst_id,
-            "order_amend",
-            "amend_order",
-            "rejected",
-            Some("limit"),
-            Some(&result.ord_id),
-            Some(&result.cl_ord_id),
-            None,
-            None,
-            None,
-            request.new_size.as_deref(),
-            request.new_price.as_deref(),
-            &operator,
-            optional_non_empty(&request.opportunity_id),
-            optional_non_empty(&request.agent_run_id),
-            request.confirmed_live == Some(true),
-            Some(&result.s_code),
-            Some(&result.s_msg),
-            Some(&result.s_msg),
-            json!({ "request": &request, "okxBody": &body, "transport": transport_hint }),
-            Some(json!(&result)),
-        );
-        return Err(classified_okx_error(
-            "okx_amend_order",
-            "改单",
-            &result.s_code,
-            &result.s_msg,
-        ));
+    let yushang_snapshot = ai_read_memory_account_snapshot(runtime.inner(), Some(&account.id));
+    if let Err(yushang_error) = yushang_check_amend_identity(
+        yushang_snapshot.as_ref(), &open_database(&app)?, &account.id,
+        &account.environment, &request.inst_id, request.ord_id.as_deref(), request.cl_ord_id.as_deref(),
+    ) {
+        yushang_amend_audit(&app, &account, &request, None, "identity_guard", "blocked",
+            None, None, Some(&yushang_error));
+        return Err(yushang_error);
     }
-    audit_trade_event(
-        &app,
-        &account,
-        &request.inst_id,
-        "order_amend",
-        "amend_order",
-        "accepted",
-        Some("limit"),
-        Some(&result.ord_id),
-        Some(&result.cl_ord_id),
-        None,
-        None,
-        None,
-        request.new_size.as_deref(),
-        request.new_price.as_deref(),
-        &operator,
-        optional_non_empty(&request.opportunity_id),
-        optional_non_empty(&request.agent_run_id),
-        request.confirmed_live == Some(true),
-        Some(&result.s_code),
-        Some(&result.s_msg),
-        None,
-        json!({ "request": &request, "okxBody": &body, "transport": transport_hint }),
-        Some(json!(&result)),
-    );
-    finish_amend_execution(&app, &execution_lease, "accepted", Some(&result), None)?;
-    Ok(result)
+    let reservation = reserve_amend_execution(&app, &account, &request, increases_risk)?;
+    match reservation {
+        ExecutionReservation::Existing(response) => {
+            yushang_validate_amend_result(&request, &response)?;
+            Ok(response)
+        }
+        ExecutionReservation::Reconcile(lease) => {
+            yushang_reconcile_submitted_amend(&app, &account, &request, &body, &lease,
+                "existing_reconciliation", "上次普通改单已尝试提交", None).await
+        }
+        ExecutionReservation::New(lease) => {
+            yushang_submit_ordinary_amend(&app, runtime.inner(), &account, &request, &body, &instrument, &lease).await
+        }
+    }
 }
 
 fn amend_increases_risk(
@@ -5934,31 +5879,6 @@ fn reserve_amend_execution(
         transaction.commit().map_err(|err| err.to_string())?;
         return Ok(response);
     }
-    if status == "confirmed_not_applied" {
-        let resumed = transaction
-            .execute(
-                "UPDATE trade_execution_attempts SET status='submitting',agent_run_id=?2,request_json=?3,
-                 owner_token=?4,lease_expires_at=?5,error=NULL,updated_at=?6
-                 WHERE execution_key=?1 AND operation='amend_order' AND status='confirmed_not_applied'",
-                params![
-                    execution_key,
-                    optional_non_empty(&request.agent_run_id),
-                    serde_json::to_string(request).map_err(|err| err.to_string())?,
-                    owner_token,
-                    lease_expires_at,
-                    now,
-                ],
-            )
-            .map_err(|err| err.to_string())?;
-        if resumed == 1 {
-            transaction.commit().map_err(|err| err.to_string())?;
-            return Ok(ExecutionReservation::New(NormalExecutionLease {
-                execution_key,
-                operation: operation.to_string(),
-                owner_token,
-            }));
-        }
-    }
     if matches!(status.as_str(), "submitting" | "reconciling" | "unknown")
         && stored_lease_expires_at <= now
     {
@@ -5990,17 +5910,11 @@ fn reserve_amend_execution(
 }
 
 fn amend_matches_order(request: &AmendOrderRequest, order: &OkxPendingOrder) -> bool {
-    let size_matches = request
-        .new_size
-        .as_deref()
-        .map(|value| normalize_fingerprint_number(value) == normalize_fingerprint_number(&order.sz))
-        .unwrap_or(true);
-    let price_matches = request
-        .new_price
-        .as_deref()
-        .map(|value| normalize_fingerprint_number(value) == normalize_fingerprint_number(&order.px))
-        .unwrap_or(true);
-    size_matches && price_matches
+    yushang_is_resting_order(&order.state)
+        && yushang_validate_amend_order_target(request, order).is_ok()
+        && (yushang_identity(request.new_size.as_deref()).is_some() || yushang_identity(request.new_price.as_deref()).is_some())
+        && yushang_amend_number_matches(request.new_size.as_deref(), &order.sz)
+        && yushang_amend_number_matches(request.new_price.as_deref(), &order.px)
 }
 
 fn amend_request_signature(request: &AmendOrderRequest) -> String {
@@ -6040,7 +5954,9 @@ fn finish_amend_execution(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|err| err.to_string())?;
-    finish_normal_execution(app, lease, status, None, response_json.as_deref(), error)
+    let yushang_order_id = response.filter(|_| status == "accepted")
+        .and_then(|yushang_response| yushang_identity(Some(&yushang_response.ord_id)));
+    finish_normal_execution(app, lease, status, yushang_order_id, response_json.as_deref(), error)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -7515,7 +7431,7 @@ async fn okx_place_algo_order_inner(
     }
     let account = load_local_account_secret(&app, request.account_id.as_deref())?;
     let account_config = ensure_trade_account(&account, &request.environment).await?;
-    let instrument = fetch_instrument(&app, &request.inst_id).await?;
+    let instrument = yushang_trade_instrument(&app, &request.inst_id, &account.environment).await?;
     validate_algo_request(&request, &instrument, &account_config.pos_mode)?;
 
     let operator = normalize_trade_operator(request.operator.as_ref());
@@ -8168,7 +8084,7 @@ fn confirmed_close_position_rejection(error: &str) -> Option<ConfirmedClosePosit
         || parsed.source != "okx_trade_order"
         || parsed.retryable
         || parsed.code.is_empty()
-        || parsed.code == "0"
+        || matches!(parsed.code.as_str(), "0" | "51001" | "51169" | "51023")
         || is_duplicate_client_order_error(&parsed.code, &parsed.message)
         || !matches!(parsed.category.as_str(), "order_param" | "risk_or_balance")
     {
@@ -8361,9 +8277,17 @@ pub async fn okx_close_position_with_actor(
         attach_algo_ords: None,
         order_spec_v2: None,
     };
+    // Preserve the original manual close parameters for ID-based lookup only.
+    let yushang_manual = (operator == "user" && execution_key.starts_with("user-close-position:"))
+        .then(|| ordinary.clone());
     match okx_place_order(app.clone(), runtime, ordinary).await {
         Ok(result) => Ok(result),
         Err(first_err) => {
+            // A confirmed ordinary no-position rejection is terminal; a later
+            // fallback could otherwise close a newly opened position.
+            if yushang_close_reconciliation::yushang_ordinary_no_position(&first_err) {
+                return Err(first_err);
+            }
             let rejection = confirmed_close_position_rejection(&first_err).ok_or_else(|| {
                 format!(
                     "普通 reduce-only 平仓失败，结果未确认或不满足安全降级条件；已阻止调用全平接口：{first_err}"
@@ -8386,13 +8310,17 @@ pub async fn okx_close_position_with_actor(
             )?;
             let envelope = match okx_private_post::<OkxClosePositionResult, _>(
                 &account,
-                "/api/v5/trade/close-position",
+                YUSHANG_CLOSE_PATH,
                 &body,
             )
             .await
             {
                 Ok(value) => value,
                 Err(error) => {
+                    if let Some(yushang_request) = yushang_manual.as_ref().filter(|_| yushang_no_position(&error)) {
+                        return yushang_finish_no_position(&app, &account, yushang_request, &fallback_lease,
+                            &fallback_client_order_id, &error).await;
+                    }
                     finish_trade_execution(
                         &app,
                         &fallback_lease,
@@ -8413,6 +8341,10 @@ pub async fn okx_close_position_with_actor(
                     &envelope.code,
                     &envelope.msg,
                 );
+                if let Some(yushang_request) = yushang_manual.as_ref().filter(|_| yushang_no_position(&error)) {
+                    return yushang_finish_no_position(&app, &account, yushang_request, &fallback_lease,
+                        &fallback_client_order_id, &error).await;
+                }
                 finish_trade_execution(&app, &fallback_lease, "unknown", None, None, Some(&error))?;
                 return Err(error);
             }
@@ -9552,6 +9484,12 @@ pub async fn trade_opportunity_create(
         return Err("明确创建相似新机会时必须提供 duplicateResolutionReason".to_string());
     }
     let mut conn = open_database(&app)?;
+    if request.intent == "amend" {
+        let yushang_account_id = request.account_id.as_deref().unwrap_or_default();
+        let yushang_snapshot = ai_read_memory_account_snapshot(runtime.inner(), Some(yushang_account_id));
+        yushang_check_amend_identity(yushang_snapshot.as_ref(), &conn, yushang_account_id,
+            &request.environment, &request.inst_id, request.order_id.as_deref(), request.client_order_id.as_deref())?;
+    }
     request.decision_context_id = validate_decision_context(&conn, &request, &fingerprint, now)?;
     expire_trade_opportunities(&conn, now)?;
 
@@ -10498,6 +10436,17 @@ async fn execute_trade_opportunity_after_guard(
         .execution_key
         .clone()
         .unwrap_or_else(|| trade_opportunity_execution_key(&opportunity));
+    let yushang_attached_orders = if opportunity.intent == "open" && !is_algo_order_type(&opportunity.order_type) {
+        // AI submit rebinds its place execution key to the approved opportunity.
+        let yushang_place_key = if opportunity.origin_type == "ai" {
+            trade_opportunity_execution_key(&opportunity)
+        } else {
+            execution_key.clone()
+        };
+        yushang_opportunity_attached_orders(&conn, &opportunity, &yushang_place_key)?
+    } else {
+        None
+    };
     let affected = conn
         .execute(
             "UPDATE trade_opportunities
@@ -10580,12 +10529,17 @@ async fn execute_trade_opportunity_after_guard(
                 execution_key: Some(execution_key.clone()),
             })
     } else if opportunity.intent == "amend" {
+        let yushang_target_guard = yushang_algo_amend_intent(&opportunity.order_type,
+            opportunity.order_id.as_deref(), opportunity.client_order_id.as_deref(), opportunity.algo_id.as_deref(),
+            opportunity.algo_client_order_id.as_deref(), opportunity.take_profit.is_some() || opportunity.stop_loss.is_some());
         let amend_request = AmendOrderRequest {
             account_id: opportunity.account_id.clone(),
             environment: opportunity.environment.clone(),
             inst_id: opportunity.inst_id.clone(),
             ord_id: opportunity.order_id.clone(),
             cl_ord_id: opportunity.client_order_id.clone(),
+            yushang_algo_id: opportunity.algo_id.clone(),
+            yushang_algo_cl_ord_id: opportunity.algo_client_order_id.clone(),
             new_size: optional_string(Some(opportunity.size.clone())),
             new_price: opportunity.price.clone(),
             confirmed_live: Some(confirmed_live),
@@ -10600,9 +10554,11 @@ async fn execute_trade_opportunity_after_guard(
             execution_leg: Some("primary".to_string()),
             reason: Some(opportunity.reason.clone()),
         };
-        okx_amend_order(app.clone(), runtime.clone(), amend_request)
-            .await
-            .map(|result| PlaceOrderResponse {
+        match yushang_target_guard {
+            Ok(()) => okx_amend_order(app.clone(), runtime.clone(), amend_request).await,
+            Err(yushang_err) => Err(yushang_err),
+        }
+        .map(|result| PlaceOrderResponse {
                 ord_id: result.ord_id,
                 cl_ord_id: result.cl_ord_id,
                 s_code: result.s_code,
@@ -10674,7 +10630,7 @@ async fn execute_trade_opportunity_after_guard(
             algo_cl_ord_id: opportunity.algo_client_order_id.clone(),
             execution_leg: Some("primary".to_string()),
             reason: Some(opportunity.reason.clone()),
-            attach_algo_ords: attached_algo_orders(&opportunity),
+            attach_algo_ords: yushang_attached_orders.clone(),
             order_spec_v2: None,
         };
         okx_place_order(app.clone(), runtime.clone(), order_request).await
@@ -10692,7 +10648,7 @@ async fn execute_trade_opportunity_after_guard(
                 opportunity.order_id = optional_string(Some(result.ord_id.clone()));
                 opportunity.client_order_id = optional_string(Some(result.cl_ord_id.clone()));
             }
-            if let Some(attached) = attached_algo_orders(&opportunity) {
+            if let Some(attached) = yushang_attached_orders {
                 execution.push(json!({ "kind": "protective", "mode": "attachedAlgoOrds", "attachedAlgoOrds": attached }));
             }
             let conn = open_database(&app)?;
@@ -10730,7 +10686,41 @@ async fn execute_trade_opportunity_after_guard(
     }
 }
 
-fn attached_algo_orders(opportunity: &TradeOpportunitySummary) -> Option<Vec<AttachedAlgoOrder>> {
+fn yushang_opportunity_attached_orders(
+    yushang_conn: &Connection,
+    yushang_opportunity: &TradeOpportunitySummary,
+    yushang_execution_key: &str,
+) -> Result<Option<Vec<AttachedAlgoOrder>>, String> {
+    let Some(mut yushang_attached_orders) = yushang_attached_algo_orders(yushang_opportunity, yushang_execution_key) else {
+        return Ok(None);
+    };
+    // Preserve the historical payload for the same execution key. The existing
+    // reservation still checks the full request and the credential binding.
+    let yushang_previous = yushang_conn.query_row(
+        "SELECT request_json FROM trade_execution_attempts
+         WHERE execution_key=?1 AND operation='place_order' AND opportunity_id=?2 AND account_id=?3 AND environment=?4",
+        params![yushang_execution_key, yushang_opportunity.id, yushang_opportunity.account_id, yushang_opportunity.environment],
+        |yushang_row| yushang_row.get::<_, String>(0),
+    ).optional().map_err(|yushang_error| yushang_error.to_string())?;
+    if let Some(yushang_previous) = yushang_previous {
+        let yushang_previous: PlaceOrderRequest = serde_json::from_str(&yushang_previous)
+            .map_err(|yushang_error| format!("原下单幂等记录无法解析：{yushang_error}"))?;
+        if yushang_previous.inst_id == yushang_opportunity.inst_id && yushang_previous.opportunity_revision == Some(yushang_opportunity.revision) {
+            if let Some([yushang_previous]) = yushang_previous.attach_algo_ords.as_deref() {
+                let yushang_current = &mut yushang_attached_orders[0].attach_algo_cl_ord_id;
+                if let (Some(yushang_legacy), Some(yushang_suffix)) = (yushang_previous.attach_algo_cl_ord_id.as_deref(),
+                    yushang_current.as_deref().and_then(|yushang_id| yushang_id.chars().last())) {
+                    if yushang_is_legacy_attach_id(yushang_legacy, yushang_suffix) {
+                        *yushang_current = Some(yushang_legacy.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(yushang_attached_orders))
+}
+
+fn yushang_attached_algo_orders(opportunity: &TradeOpportunitySummary, yushang_execution_key: &str) -> Option<Vec<AttachedAlgoOrder>> {
     let has_tp = opportunity
         .take_profit
         .as_ref()
@@ -10745,17 +10735,9 @@ fn attached_algo_orders(opportunity: &TradeOpportunitySummary) -> Option<Vec<Att
         return None;
     }
     Some(vec![AttachedAlgoOrder {
-        attach_algo_cl_ord_id: Some(format!(
-            "dtatt{}{}",
-            now_ms(),
-            if has_tp && has_sl {
-                "o"
-            } else if has_tp {
-                "t"
-            } else {
-                "s"
-            }
-        )),
+        attach_algo_cl_ord_id: Some(format!("dtatt{}{}",
+            &sha256_hex(format!("attach:{yushang_execution_key}").as_bytes())[..26],
+            if has_tp && has_sl { 'o' } else if has_tp { 't' } else { 's' })),
         tp_trigger_px: opportunity
             .take_profit
             .as_ref()
@@ -10855,6 +10837,11 @@ fn validate_trade_opportunity_request(
         reasons.push("reason 不能为空".to_string());
     }
     if is_order_management {
+        if request.intent == "amend" {
+            yushang_algo_amend_intent(&request.order_type, request.order_id.as_deref(),
+                request.client_order_id.as_deref(), request.algo_id.as_deref(), request.algo_client_order_id.as_deref(),
+                request.take_profit.is_some() || request.stop_loss.is_some())?;
+        }
         let has_target = optional_string(request.order_id.clone()).is_some()
             || optional_string(request.client_order_id.clone()).is_some()
             || optional_string(request.algo_id.clone()).is_some()
@@ -13884,6 +13871,10 @@ mod idempotency_tests {
     #[test]
     fn amend_reconciliation_requires_every_requested_field_to_match() {
         let mut order = OkxPendingOrder {
+            inst_id: "BTC-USDT-SWAP".to_string(),
+            ord_id: "ord-1".to_string(),
+            ord_type: "limit".to_string(),
+            state: "live".to_string(),
             sz: "2.000".to_string(),
             px: "65000.0".to_string(),
             ..Default::default()
@@ -13894,6 +13885,8 @@ mod idempotency_tests {
             inst_id: "BTC-USDT-SWAP".to_string(),
             ord_id: Some("ord-1".to_string()),
             cl_ord_id: None,
+            yushang_algo_id: None,
+            yushang_algo_cl_ord_id: None,
             new_size: Some("2".to_string()),
             new_price: Some("65000".to_string()),
             confirmed_live: None,
@@ -13906,6 +13899,15 @@ mod idempotency_tests {
             reason: Some("test".to_string()),
         };
         assert!(amend_matches_order(&request, &order));
+        for yushang_state in ["filled", "canceled", "unknown"] {
+            order.state = yushang_state.into();
+            assert!(!amend_matches_order(&request, &order));
+        }
+        order.state = "partially_filled".into();
+        assert!(amend_matches_order(&request, &order));
+        order.algo_id = "demo-protection".into();
+        assert!(!amend_matches_order(&request, &order));
+        order.algo_id.clear();
         order.px = "64999".to_string();
         assert!(!amend_matches_order(&request, &order));
     }
@@ -13940,7 +13942,7 @@ pub async fn trade_precheck(
     ));
 
     let instrument_started = Instant::now();
-    let instrument = fetch_instrument(&app, &request.inst_id).await?;
+    let instrument = yushang_trade_instrument(&app, &request.inst_id, &request.environment).await?;
     let instrument_ms = instrument_started.elapsed().as_millis() as u64;
     if !instrument.inst_type.eq_ignore_ascii_case("SWAP") {
         reasons.push("当前只支持 OKX 永续合约 SWAP".to_string());

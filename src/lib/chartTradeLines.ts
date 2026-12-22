@@ -1,6 +1,7 @@
 import type { TFunction } from "i18next";
 import type { ChartOrderLine, ChartPositionRange, OkxAlgoOrder, OkxInstrumentSummary, OkxPendingOrder, OkxPosition, Ticker } from "../types";
 import { chartOrderVisual, chartPositionLabel, formatChartOrderLabel, formatChartPosition, normalizeChartPosSide } from "./chartTradeSemantics";
+import { isOrdinaryPendingOrder, yushangHasExplicitSnapshotAlgo, yushangIsPriceAmendablePendingOrder, yushangSamePendingAlgo } from "./pendingOrderClassification";
 
 const TERMINAL_STATES = new Set(["filled", "canceled", "cancelled", "failed", "rejected", "mmp_canceled", "order_failed", "effective", "triggered"]);
 
@@ -80,10 +81,11 @@ export function buildSharedChartOrderLines({
     triggerPrice?: number;
     orderPriceText?: string;
     fallbackLabel: string;
+    yushangPriceEditable?: boolean;
   };
   const lines: ChartOrderLine[] = [];
   const seen = new Set<string>();
-  const pendingAlgoKeys = new Set(algoOrders.filter((order) => order.instId === symbol && isActiveChartAlgoOrder(order)).flatMap((order) => [order.algoId, order.algoClOrdId]).filter(Boolean));
+  const yushangPendingAlgos = algoOrders.filter((order) => order.instId === symbol && isActiveChartAlgoOrder(order));
   const add = (input: LineInput) => {
     const price = Number(overrides[input.id]?.price ?? input.priceText);
     if (!Number.isFinite(price) || price <= 0) return;
@@ -97,7 +99,10 @@ export function buildSharedChartOrderLines({
       ? findClosingLinePosition(positions, symbol, input.side, input.posSide)
       : undefined;
     const visual = chartOrderVisual(input.type, input);
-    const editable = input.type === "limit" ? Boolean(input.orderId || input.clientOrderId) : Boolean(input.algoId || input.algoClientOrderId);
+    const editable = input.type === "limit"
+      ? input.yushangPriceEditable === true && Boolean(input.orderId?.trim() || input.clientOrderId?.trim())
+      : Boolean(input.algoId?.trim() || input.algoClientOrderId?.trim())
+        && (input.type !== "trigger" || input.orderPriceText === "-1" || Number(input.orderPriceText) > 0);
     lines.push({
       ...input,
       instId: symbol,
@@ -120,24 +125,34 @@ export function buildSharedChartOrderLines({
   }
   for (const order of orders) {
     if (order.instId !== symbol || !isActiveChartPendingOrder(order)) continue;
-    const embeddedAlgo = Boolean(order.isAlgo || order.algoId || order.algoClOrdId);
-    const embeddedAlgoId = order.algoId || order.algoClOrdId;
-    if (embeddedAlgo && (!embeddedAlgoId || !pendingAlgoKeys.has(embeddedAlgoId))) continue;
-    const id = order.ordId || order.clOrdId || order.algoId || order.algoClOrdId;
-    if (!id) continue;
-    const type: ChartOrderLine["type"] = order.isAlgo || order.ordType === "trigger" ? "trigger" : "limit";
-    add({ id: `order-${id}`, type, source: order.isAlgo ? "algo" : "order", side: order.side, posSide: order.posSide, reduceOnly: order.reduceOnly, size: order.sz, orderId: order.ordId, clientOrderId: order.clOrdId, algoId: order.algoId, algoClientOrderId: order.algoClOrdId, priceText: type === "trigger" ? order.triggerPx || order.px : order.px, triggerPrice: Number(order.triggerPx || order.px) || undefined, orderPriceText: type === "trigger" ? order.ordPx : undefined, fallbackLabel: formatChartOrderLabel(type, order, order.sz, t) });
-    const nested = Boolean((order.algoId && pendingAlgoKeys.has(order.algoId)) || (order.algoClOrdId && pendingAlgoKeys.has(order.algoClOrdId)));
-    if (!nested) {
-      add({ id: `order-${id}-tp`, type: "tp", source: order.algoId || order.algoClOrdId ? "algo" : "order", side: order.side, posSide: order.posSide, reduceOnly: order.reduceOnly, size: order.sz, orderId: order.ordId, clientOrderId: order.clOrdId, algoId: order.algoId, algoClientOrderId: order.algoClOrdId, priceText: order.tpTriggerPx, fallbackLabel: formatChartOrderLabel("tp", order, order.sz, t) });
-      add({ id: `order-${id}-sl`, type: "sl", source: order.algoId || order.algoClOrdId ? "algo" : "order", side: order.side, posSide: order.posSide, reduceOnly: order.reduceOnly, size: order.sz, orderId: order.ordId, clientOrderId: order.clOrdId, algoId: order.algoId, algoClientOrderId: order.algoClOrdId, priceText: order.slTriggerPx, fallbackLabel: formatChartOrderLabel("sl", order, order.sz, t) });
+    if (isOrdinaryPendingOrder(order)) {
+      // A stale ordinary-shaped row can still carry a strategy ID in its ordinary ID slot.
+      const yushangIdentityConflict = yushangPendingAlgos.some((yushangOrder) => yushangSamePendingAlgo(yushangOrder, {
+        instId: order.instId, algoId: order.ordId, algoClOrdId: order.clOrdId,
+      }));
+      if (yushangIdentityConflict) continue;
+      const id = order.ordId || order.clOrdId;
+      if (!id) continue;
+      const yushangOrderLine = { source: "order" as const, side: order.side, posSide: order.posSide, reduceOnly: order.reduceOnly, size: order.sz, orderId: order.ordId, clientOrderId: order.clOrdId };
+      add({ ...yushangOrderLine, id: `order-${id}`, type: "limit", priceText: order.px, fallbackLabel: formatChartOrderLabel("limit", order, order.sz, t), yushangPriceEditable: yushangIsPriceAmendablePendingOrder(order) });
+      // The parent entry's identities do not identify its attached protection.
+      add({ ...yushangOrderLine, id: `order-${id}-tp`, type: "tp", priceText: order.tpTriggerPx, fallbackLabel: formatChartOrderLabel("tp", order, order.sz, t) });
+      add({ ...yushangOrderLine, id: `order-${id}-sl`, type: "sl", priceText: order.slTriggerPx, fallbackLabel: formatChartOrderLabel("sl", order, order.sz, t) });
+    } else if (yushangHasExplicitSnapshotAlgo(order) && !yushangPendingAlgos.some((yushangOrder) => yushangSamePendingAlgo(order, yushangOrder))) {
+      // Project only explicit algo semantics; a positive legacy px is not a trigger or limit price.
+      yushangAddAlgoLines(order);
     }
   }
-  for (const order of algoOrders) {
-    if (order.instId !== symbol || !isActiveChartAlgoOrder(order)) continue;
-    const id = order.algoId || order.algoClOrdId || `${order.instId}-${order.cTime}`;
-    add({ id: `algo-${id}-tp`, type: "tp", source: "algo", side: order.side, posSide: order.posSide, reduceOnly: order.reduceOnly, size: order.sz, algoId: order.algoId, algoClientOrderId: order.algoClOrdId, priceText: order.tpTriggerPx, fallbackLabel: formatChartOrderLabel("tp", order, order.sz, t) });
-    add({ id: `algo-${id}-sl`, type: "sl", source: "algo", side: order.side, posSide: order.posSide, reduceOnly: order.reduceOnly, size: order.sz, algoId: order.algoId, algoClientOrderId: order.algoClOrdId, priceText: order.slTriggerPx, fallbackLabel: formatChartOrderLabel("sl", order, order.sz, t) });
+  for (const order of yushangPendingAlgos) yushangAddAlgoLines(order);
+
+  function yushangAddAlgoLines(yushangOrder: OkxPendingOrder | OkxAlgoOrder) {
+    const yushangId = yushangOrder.algoId?.trim() || yushangOrder.algoClOrdId?.trim() || `${yushangOrder.instId}-${yushangOrder.cTime}`;
+    const yushangLine = { source: "algo" as const, side: yushangOrder.side, posSide: yushangOrder.posSide, reduceOnly: yushangOrder.reduceOnly, size: yushangOrder.sz, algoId: yushangOrder.algoId, algoClientOrderId: yushangOrder.algoClOrdId };
+    if (yushangOrder.ordType?.trim().toLowerCase() === "trigger") {
+      add({ ...yushangLine, id: `algo-${yushangId}-trigger`, type: "trigger", priceText: yushangOrder.triggerPx, orderPriceText: yushangOrder.ordPx, fallbackLabel: formatChartOrderLabel("trigger", yushangOrder, yushangOrder.sz, t) });
+    }
+    add({ ...yushangLine, id: `algo-${yushangId}-tp`, type: "tp", priceText: yushangOrder.tpTriggerPx, fallbackLabel: formatChartOrderLabel("tp", yushangOrder, yushangOrder.sz, t) });
+    add({ ...yushangLine, id: `algo-${yushangId}-sl`, type: "sl", priceText: yushangOrder.slTriggerPx, fallbackLabel: formatChartOrderLabel("sl", yushangOrder, yushangOrder.sz, t) });
   }
   return lines;
 }

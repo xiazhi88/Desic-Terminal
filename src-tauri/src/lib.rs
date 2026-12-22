@@ -74,6 +74,9 @@ mod trade_commands;
 mod trade_domain;
 mod trade_review;
 mod trade_support;
+mod yushang_diagnostics;
+mod yushang_settlement;
+mod yushang_startup;
 mod voice;
 mod voice_local;
 mod voice_stream;
@@ -2203,6 +2206,18 @@ fn ai_automation_review_detail_blocking(
     )?
     .ok_or_else(|| "未找到该复盘关联的 PositionEpisode".to_string())?;
     episode.events = load_position_episode_events(&conn, &episode.id)?;
+    // The local daily-loss guard uses the existing realized_pnl column. For the
+    // review's fee breakdown, use the exact linked exchange gross, not net twice.
+    let yushang_gross: Option<Option<String>> = conn.query_row(
+        "SELECT h.pnl FROM position_episodes e JOIN okx_position_history h
+           ON h.account_id=e.account_id AND h.environment=e.environment AND h.inst_id=e.inst_id
+           AND h.pos_id=e.exchange_pos_id AND h.okx_utime=e.close_time
+         WHERE e.id=?1 AND e.account_id=?2 AND e.environment=?3 AND e.status='closed'",
+        params![episode.id,account.id,account.environment], |yushang_row| yushang_row.get(0),
+    ).optional().map_err(|yushang_error| yushang_error.to_string())?;
+    if let Some(yushang_gross) = yushang_gross {
+        episode.realized_pnl = yushang_gross.filter(|yushang_value| parse_optional_f64(yushang_value).is_some());
+    }
 
     let start_ms = episode.open_time.saturating_sub(6 * 60 * 60 * 1000);
     let event_end = episode
@@ -4247,7 +4262,7 @@ struct TradePrecheckTiming {
     account_config_cache_hit: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct PlaceOrderRequest {
     account_id: Option<String>,
@@ -4514,7 +4529,7 @@ async fn fetch_okx_time_state_once(timeout_duration: Duration) -> Result<OkxTime
     let url = format!("{}{}", REST_BASE, PATH);
     let envelope = timeout(
         timeout_duration,
-        get_json_once::<OkxTime>(&client, &url, PATH),
+        get_json_once::<OkxTime>(&client, &url, PATH, false),
     )
     .await
     .map_err(|_| format!("OKX 网络检测超时（{} 秒）", timeout_duration.as_secs()))?
@@ -5430,12 +5445,22 @@ async fn sync_kline_integrity(
         .map(|hours| hours.min(24 * 30));
     let required_days = normalize_required_days(request.required_days);
     let reserved = runtime.reserve(&symbols, &intervals).await;
+    if request.blocking.unwrap_or(false) && reserved.len() != symbols.len() * intervals.len() {
+        // Another sync owns part of the batch. Never mistake a subset for a complete baseline.
+        runtime.release(&reserved).await;
+        return Err("部分交易对正在同步，请稍后重试完整性检查".to_owned());
+    }
     if reserved.is_empty() {
         return Ok(KlineSyncSummary {
             reports: Vec::new(),
         });
     }
     if request.blocking.unwrap_or(false) {
+        if let Some(yushang_hours) = recent_hours.filter(|_| intervals.len() == 1 && intervals[0] == "1m") {
+            let yushang_result = yushang_startup::yushang_batch(&app, &symbols, yushang_hours).await;
+            runtime.release(&reserved).await;
+            return yushang_result;
+        }
         let reports = sync_kline_set(
             app,
             symbols,
@@ -6157,7 +6182,7 @@ pub(crate) async fn systematic_profile_portfolio_snapshot(
     if !snapshot.positions_complete || !snapshot.orders_complete {
         return Err("策略 Profile 账户快照不完整，无法安全执行".to_string());
     }
-    let instrument = crate::trade_support::fetch_instrument(&app, inst_id).await?;
+    let instrument = crate::trade_support::yushang_trade_instrument(&app, inst_id, &snapshot.environment).await?;
     let contract_value = parse_optional_f64(&instrument.ct_val)
         .filter(|value| *value > 0.0)
         .unwrap_or(1.0);
@@ -9780,17 +9805,7 @@ async fn scan_kline_window(
     let symbol = symbol.to_string();
     let interval = interval.to_string();
     run_kline_read_database_blocking(app, move |conn| {
-        Ok(KlineDatabaseScan {
-            existing: existing_open_times(conn, &symbol, &interval, start_open, end_open)?,
-            invalid_reasons: existing_invalid_candle_reasons(
-                conn,
-                &symbol,
-                &interval,
-                start_open,
-                end_open,
-                strict_confirm_before,
-            )?,
-        })
+        yushang_scan_existing(conn, &symbol, &interval, start_open, end_open, strict_confirm_before)
     })
     .await
 }
@@ -10907,9 +10922,9 @@ fn upsert_okx_history_fills(
               sub_type=excluded.sub_type,
               fill_px=excluded.fill_px,
               fill_sz=excluded.fill_sz,
-              fill_pnl=excluded.fill_pnl,
-              fee=excluded.fee,
-              fee_ccy=excluded.fee_ccy,
+              fill_pnl=COALESCE(NULLIF(TRIM(excluded.fill_pnl),''),okx_fills.fill_pnl),
+              fee=COALESCE(NULLIF(TRIM(excluded.fee),''),okx_fills.fee),
+              fee_ccy=COALESCE(NULLIF(TRIM(excluded.fee_ccy),''),okx_fills.fee_ccy),
               source_endpoint=excluded.source_endpoint,
               operator=CASE
                 WHEN okx_fills.operator IS NULL OR okx_fills.operator = '' OR okx_fills.operator = 'unknown'
@@ -11380,6 +11395,8 @@ fn reconcile_official_position_history(
         load_latest_official_position_history(conn, account_id, environment, inst_id)?;
     let mut inserted = 0usize;
     for official in official_rows {
+        // OKX realizedPnl is already net of fees. Do not add the fees a second time.
+        let yushang_net = yushang_settlement::yushang_official_net(&official);
         let closed_qty = official_quantity(&official.close_total_pos);
         let official_is_closed = official.close_time > 0 || closed_qty != "0";
         let matched_episode = conn
@@ -11423,6 +11440,7 @@ fn reconcile_official_position_history(
                          remaining_qty='0',
                          avg_close_px=COALESCE(NULLIF(?5,''),avg_close_px),
                          realized_pnl=COALESCE(NULLIF(?6,''),realized_pnl),
+                         net_pnl=COALESCE(?12, CASE WHEN status='closed' THEN net_pnl END),
                          fees=COALESCE(NULLIF(?7,''),fees),
                          funding_fee=COALESCE(NULLIF(?8,''),funding_fee),
                          liq_penalty=COALESCE(NULLIF(?9,''),liq_penalty),
@@ -11441,6 +11459,7 @@ fn reconcile_official_position_history(
                         official.liq_penalty,
                         now_ms(),
                         episode_id,
+                        yushang_net,
                     ],
                 )
             } else {
@@ -11511,7 +11530,7 @@ fn reconcile_official_position_history(
                 official.fee,
                 official.funding_fee,
                 official.liq_penalty,
-                official.realized_pnl,
+                yushang_net,
                 now,
             ],
         )
@@ -11678,6 +11697,7 @@ struct ActiveEpisodeBuild {
     close_notional: f64,
     realized_pnl: f64,
     fees: f64,
+    yushang_incomplete: bool,
     last_trade_id: Option<String>,
     last_fill_time: i64,
     event_count: usize,
@@ -11710,6 +11730,7 @@ impl ActiveEpisodeBuild {
             close_notional: 0.0,
             realized_pnl: 0.0,
             fees: 0.0,
+            yushang_incomplete: false,
             last_trade_id: fill.trade_id.clone(),
             last_fill_time: fill.okx_ts,
             event_count: 0,
@@ -11740,15 +11761,21 @@ impl ActiveEpisodeBuild {
         self.remaining_qty = (self.remaining_qty - close_qty).max(0.0);
         self.close_notional += close_qty * price;
         self.close_time = Some(fill.okx_ts);
-        self.realized_pnl +=
-            parse_optional_f64(fill.fill_pnl.as_deref().unwrap_or("")).unwrap_or(0.0);
+        if let Some(yushang_amount) = fill.fill_pnl.as_deref().and_then(parse_optional_f64) {
+            self.realized_pnl += yushang_amount;
+        } else {
+            self.yushang_incomplete = true;
+        }
         self.add_common_allocated(fill, allocation);
     }
 
     fn add_common_allocated(&mut self, fill: &EpisodeFillRow, allocation: f64) {
         let bounded_allocation = allocation.clamp(0.0, 1.0);
-        self.fees += parse_optional_f64(fill.fee.as_deref().unwrap_or("")).unwrap_or(0.0)
-            * bounded_allocation;
+        if let Some(yushang_fee) = fill.fee.as_deref().and_then(parse_optional_f64) {
+            self.fees += yushang_fee * bounded_allocation;
+        } else {
+            self.yushang_incomplete = true;
+        }
         self.last_trade_id = fill.trade_id.clone().or_else(|| self.last_trade_id.clone());
         self.last_fill_time = fill.okx_ts;
         let origin = fill.operator.clone().unwrap_or_else(|| "user".to_string());
@@ -11937,7 +11964,7 @@ fn insert_position_episode(
             avg_close,
             trim_float(episode.realized_pnl),
             trim_float(episode.fees),
-            trim_float(episode.realized_pnl + episode.fees),
+            (!episode.yushang_incomplete).then(|| trim_float(episode.realized_pnl + episode.fees)),
             episode.last_trade_id,
             episode.last_fill_time,
             episode
@@ -12246,7 +12273,8 @@ fn update_episode_bill_totals(
     let net = realized_value + fees_value + funding_value + liq_value;
     conn.execute(
         "UPDATE position_episodes
-         SET funding_fee = ?2, liq_penalty = ?3, net_pnl = ?4, updated_at = ?5
+         SET funding_fee = ?2, liq_penalty = ?3,
+             net_pnl = CASE WHEN net_pnl IS NOT NULL THEN ?4 END, updated_at = ?5
          WHERE id = ?1",
         params![
             episode_id,
@@ -21815,6 +21843,8 @@ fn initialize_database_v1_with_conn(conn: &Connection) -> Result<(), String> {
             crate::market_radar_workspace::migrate_market_radar_workspace(conn)?;
             remove_database_v1_obsolete_objects(conn)?;
             scrub_private_exchange_storage(conn)?;
+            yushang_settlement::yushang_repair_linked_net(conn)?;
+            yushang_startup::yushang_ensure_metrics(conn)?;
             validate_database_v1(conn)
         })();
         return finish_database_v1_transaction(conn, result);
@@ -21830,6 +21860,8 @@ fn initialize_database_v1_with_conn(conn: &Connection) -> Result<(), String> {
         crate::market_radar_workspace::migrate_market_radar_workspace(conn)?;
         remove_database_v1_obsolete_objects(conn)?;
         scrub_private_exchange_storage(conn)?;
+        yushang_settlement::yushang_repair_linked_net(conn)?;
+        yushang_startup::yushang_ensure_metrics(conn)?;
         validate_database_v1(conn)?;
         conn.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)
             .map_err(|err| err.to_string())?;
@@ -23271,30 +23303,6 @@ fn upsert_ai_message(
     Ok(())
 }
 
-fn existing_open_times(
-    conn: &Connection,
-    symbol: &str,
-    interval: &str,
-    start_open: i64,
-    end_open: i64,
-) -> Result<Vec<i64>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT open_time
-             FROM candles
-             WHERE symbol = ?1 AND interval = ?2 AND open_time BETWEEN ?3 AND ?4
-             ORDER BY open_time ASC",
-        )
-        .map_err(|err| err.to_string())?;
-    let rows = stmt
-        .query_map(params![symbol, interval, start_open, end_open], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map_err(|err| err.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|err| err.to_string())
-}
-
 fn insert_kline_sync_run(conn: &Connection, report: &KlineSyncReport) -> Result<(), String> {
     let invalid_reasons =
         serde_json::to_string(&report.invalid_reasons).map_err(|err| err.to_string())?;
@@ -23385,14 +23393,14 @@ fn apply_kline_retry_state(conn: &Connection, report: &mut KlineSyncReport) {
     report.retry_after = Some(now_ms() + delay_minutes * 60_000);
 }
 
-fn existing_invalid_candle_reasons(
+fn yushang_scan_existing(
     conn: &Connection,
     symbol: &str,
     interval: &str,
     start_open: i64,
     end_open: i64,
     strict_confirm_before: i64,
-) -> Result<Vec<String>, String> {
+) -> Result<KlineDatabaseScan, String> {
     let mut stmt = conn
         .prepare(
             "SELECT open_time, open, high, low, close, volume, confirm
@@ -23416,9 +23424,11 @@ fn existing_invalid_candle_reasons(
         .map_err(|err| err.to_string())?;
     let step = bar_ms(interval).ok_or_else(|| format!("unsupported interval {}", interval))?;
     let mut reasons = Vec::new();
+    let mut yushang_times = Vec::new();
     for row in rows {
         let (open_time_ms, open, high, low, close, volume, confirm) =
             row.map_err(|err| err.to_string())?;
+        yushang_times.push(open_time_ms);
         let raw = RawCandle {
             open_time_ms,
             open,
@@ -23437,7 +23447,7 @@ fn existing_invalid_candle_reasons(
             Some(strict_confirm_before),
         ));
     }
-    Ok(reasons)
+    Ok(KlineDatabaseScan { existing: yushang_times, invalid_reasons: reasons })
 }
 
 fn upsert_raw_candles(
@@ -24029,11 +24039,11 @@ fn validate_raw_candle(
             interval, candle.open_time_ms
         ));
     }
-    let open = candle.open.parse::<f64>().ok();
-    let high = candle.high.parse::<f64>().ok();
-    let low = candle.low.parse::<f64>().ok();
-    let close = candle.close.parse::<f64>().ok();
-    let volume = candle.volume.parse::<f64>().ok();
+    let open = parse_optional_f64(&candle.open);
+    let high = parse_optional_f64(&candle.high);
+    let low = parse_optional_f64(&candle.low);
+    let close = parse_optional_f64(&candle.close);
+    let volume = parse_optional_f64(&candle.volume);
     match (open, high, low, close) {
         (Some(open), Some(high), Some(low), Some(close)) => {
             if high < low {
@@ -24136,18 +24146,19 @@ async fn fetch_history_candles_page(
             break;
         }
         let mut oldest = after;
-        let mut saw_in_range = false;
         for row in envelope.data {
             if let Some(raw) = normalize_raw_candle(&row) {
                 oldest = oldest.min(raw.open_time_ms);
                 if raw.open_time_ms >= from_open && raw.open_time_ms <= to_open {
-                    saw_in_range = true;
                     rows.insert(raw.open_time_ms, raw);
                 }
             }
         }
-        if oldest <= lower_bound || !saw_in_range && oldest < from_open {
+        if oldest <= lower_bound {
             break;
+        }
+        if oldest >= after {
+            return Err(format!("{symbol} {interval} 历史分页未推进，请重试数据校验"));
         }
         after = oldest;
     }
@@ -24347,11 +24358,18 @@ async fn get_json<T>(path: &str) -> Result<OkxEnvelope<T>, String>
 where
     T: for<'de> Deserialize<'de>,
 {
+    yushang_public_get(path, false).await
+}
+
+async fn yushang_public_get<T>(path: &str, yushang_demo: bool) -> Result<OkxEnvelope<T>, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
     let url = format!("{}{}", REST_BASE, path);
     let client = reqwest_client()?;
     let mut last_error = String::new();
     for attempt in 0..=OKX_PUBLIC_REST_RETRY_DELAYS_MS.len() {
-        match get_json_once::<T>(&client, &url, path).await {
+        match get_json_once::<T>(&client, &url, path, yushang_demo).await {
             Ok(envelope) => return Ok(envelope),
             Err(err) => {
                 let retryable = err.retryable;
@@ -24380,6 +24398,7 @@ async fn get_json_once<T>(
     client: &reqwest::Client,
     url: &str,
     path: &str,
+    yushang_demo: bool,
 ) -> Result<OkxEnvelope<T>, RestRequestError>
 where
     T: for<'de> Deserialize<'de>,
@@ -24391,8 +24410,14 @@ where
             retry_delay_ms: Some(OKX_PUBLIC_REST_RATE_LIMIT_RETRY_MS),
             message,
         })?;
-    let response = client
-        .get(url)
+    yushang_startup::yushang_count_request();
+    let yushang_get = client.get(url);
+    let yushang_get = if yushang_demo {
+        yushang_get.header("x-simulated-trading", "1")
+    } else {
+        yushang_get
+    };
+    let response = yushang_get
         .send()
         .await
         .map_err(|err| RestRequestError {
@@ -24627,6 +24652,14 @@ fn classify_okx_error(
             "risk_or_balance",
             "保证金、仓位或风控条件不满足。",
             "检查可用余额、杠杆、全仓/逐仓、当前持仓方向和可平数量。",
+            false,
+        );
+    }
+    if matches!(code, "51169" | "51023") {
+        return (
+            "order_param",
+            "OKX 未找到该方向可平的仓位。",
+            "请先核对持仓和历史成交，不要重复平仓。",
             false,
         );
     }
@@ -26464,6 +26497,8 @@ pub fn run() {
             ai_skill_version_discard,
             frontend_log,
             export_diagnostics,
+            yushang_diagnostics::yushang_diagnostics_preview,
+            yushang_diagnostics::yushang_diagnostics_export,
             export_chart_csv,
             migrate_sensitive_config,
             proxy_config_summary,
@@ -26572,6 +26607,7 @@ pub fn run() {
             load_market_assets_cache,
             save_market_assets_cache,
             ensure_instruments_cache,
+            crate::trade_support::yushang_demo_instrument,
             equity_security_directory,
             equity_security_localizations,
             okx_ticker,
@@ -29680,6 +29716,15 @@ mod tests {
         assert_eq!(episodes[0].status, "closed");
         assert_eq!(episodes[0].remaining_qty, "0");
         assert_eq!(episodes[0].close_time, Some(900000));
+        assert_eq!(episodes[0].net_pnl.as_deref(), Some("3.2"));
+        // A late loss must replace the opening fee, including on a repeat rebuild.
+        conn.execute("UPDATE okx_position_history SET pnl='-5',realized_pnl='-5.2',fee='-0.2',funding_fee='0' WHERE pos_id='pos-official-close'", []).unwrap();
+        for _ in 0..2 {
+            rebuild_position_episodes_for_account(&mut conn, account_id, environment, Some(inst_id)).unwrap();
+            let yushang_rows = load_position_episodes(&conn, account_id, environment, Some(inst_id), 10).unwrap();
+            assert_eq!(yushang_rows.len(), 1);
+            assert_eq!(yushang_rows[0].net_pnl.as_deref(), Some("-5.2"));
+        }
         let exchange_pos_id: Option<String> = conn
             .query_row(
                 "SELECT exchange_pos_id FROM position_episodes WHERE id=?1",
@@ -29769,6 +29814,7 @@ mod tests {
             )
             .expect("read linked official position id");
         assert_eq!(exchange_pos_id.as_deref(), Some("pos-match-1"));
+        assert_eq!(episodes[0].net_pnl.as_deref(), Some("2.8"));
     }
 
     fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {

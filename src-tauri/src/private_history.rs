@@ -803,7 +803,7 @@ fn normalized_trade_fill_from_account_bill(
         ("fillPnl", "pnl"),
         ("feeCcy", "ccy"),
     ] {
-        if !object.contains_key(fill_key) {
+        if object.get(fill_key).is_none_or(|yushang_v| yushang_v.is_null() || yushang_v.as_str().is_some_and(|yushang_s| yushang_s.trim().is_empty())) {
             if let Some(value) = object.get(bill_key).cloned() {
                 object.insert(fill_key.to_string(), value);
             }
@@ -860,7 +860,13 @@ pub(crate) fn backfill_trade_fills_from_account_bills(
         .into_iter()
         .filter_map(normalized_trade_fill_from_account_bill)
         .collect::<Vec<_>>();
-    upsert_okx_history_fills(conn, account, "account-bills-fallback", &fills)
+    let yushang_inserted = upsert_okx_history_fills(conn, account, "account-bills-fallback", &fills)?;
+    // Rows may arrive before the exchange has populated fillPnl. Never overwrite an
+    // explicit zero or infer a missing close by date, price or symbol alone.
+    let yushang_fixed = crate::yushang_settlement::yushang_fill_blanks(
+        conn, &account.id, &account.environment, inst_id,
+    )?;
+    Ok(yushang_inserted + yushang_fixed)
 }
 
 pub(crate) fn private_history_status(
@@ -1593,6 +1599,11 @@ mod tests {
             0,
             "the repair must be idempotent"
         );
+        conn.execute("UPDATE okx_fills SET fill_pnl='' WHERE bill_id='bill-close-long'", []).unwrap();
+        assert_eq!(backfill_trade_fills_from_account_bills(&mut conn, &account, None).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT fill_pnl FROM okx_fills", [], |yushang_row| yushang_row.get::<_, String>(0)).unwrap(), "0.05676");
+        conn.execute("UPDATE okx_fills SET fill_pnl='0' WHERE bill_id='bill-close-long'", []).unwrap();
+        assert_eq!(backfill_trade_fills_from_account_bills(&mut conn, &account, None).unwrap(), 0);
     }
 
     #[test]

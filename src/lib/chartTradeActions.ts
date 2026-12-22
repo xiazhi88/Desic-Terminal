@@ -16,6 +16,7 @@ import {
   placeOkxAlgoOrder,
   placeOkxOrder,
 } from "./okx";
+import { yushangIsAttachedOrderId } from "./pendingOrderClassification";
 
 type InstrumentRules = Pick<OkxInstrumentSummary, "tickSz" | "lotSz" | "minSz">;
 
@@ -58,7 +59,11 @@ function decimalPlaces(step?: string) {
 
 function formatStep(value: number, instrument?: InstrumentRules) {
   const digits = Math.max(decimalPlaces(instrument?.lotSz), decimalPlaces(instrument?.minSz));
-  return value.toFixed(digits).replace(/0+$/, "").replace(/\.$/, "");
+  return yushangTrimFraction(value.toFixed(digits));
+}
+
+function yushangTrimFraction(yushangText: string) {
+  return yushangText.includes(".") ? yushangText.replace(/0+$/, "").replace(/\.$/, "") : yushangText;
 }
 
 /** Round down to exchange-valid lot/min size and cap at max when provided. */
@@ -83,7 +88,8 @@ export function normalizeChartPrice(value: string | number, instrument?: Instrum
   if (!Number.isFinite(numeric) || numeric <= 0) return "";
   const tick = Number(instrument?.tickSz);
   if (!Number.isFinite(tick) || tick <= 0) return String(numeric);
-  return (Math.round((numeric + Number.EPSILON) / tick) * tick).toFixed(decimalPlaces(instrument?.tickSz)).replace(/0+$/, "").replace(/\.$/, "");
+  const yushangRounded = Math.round((numeric + Number.EPSILON) / tick) * tick;
+  return yushangRounded > 0 ? yushangTrimFraction(yushangRounded.toFixed(decimalPlaces(instrument?.tickSz))) : "";
 }
 
 export function isChartAlgoLine(line: Pick<ChartOrderLine, "source" | "algoId" | "algoClientOrderId" | "editKind">) {
@@ -108,6 +114,12 @@ export async function amendChartOrder(context: ChartTradeActionContext, edit: Ch
   requireLiveConfirmation(context, confirmedLive);
   const line = edit.line;
   requireIdentity(line);
+  if (line.editKind === "order-price" && (line.source !== "order" || line.type !== "limit"
+    || isChartAlgoLine(line) || yushangIsAttachedOrderId(line.orderId) || yushangIsAttachedOrderId(line.clientOrderId)
+    || !(line.orderId?.trim() || line.clientOrderId?.trim()))) {
+    throw new Error("This order is not an unambiguous ordinary limit order. For attached protection, verify the strategy order and select its explicit TP or SL field.");
+  }
+  if (line.editable !== true) throw new Error("This chart line is not editable.");
   const instId = line.instId || context.defaultInstId || "";
   if (!instId) throw new Error("The chart order is missing its instrument.");
   const instrument = instrumentFor(context, instId);
@@ -120,16 +132,20 @@ export async function amendChartOrder(context: ChartTradeActionContext, edit: Ch
       instId,
       ordId: line.orderId,
       clOrdId: line.clientOrderId,
-      newSize: line.size ? normalizeChartSize(line.size, instrument) : undefined,
       newPrice: nextPrice,
       confirmedLive,
       executionKey: executionKey(context, instId, line.executionKey),
     });
   }
-  if (line.editKind !== "algo-trigger" && line.editKind !== "algo-tp" && line.editKind !== "algo-sl") throw new Error("This chart line is not editable.");
+  const yushangAlgoEditKind = line.type === "tp" ? "algo-tp" : line.type === "sl" ? "algo-sl" : line.type === "trigger" ? "algo-trigger" : undefined;
+  if (!yushangAlgoEditKind || line.editKind !== yushangAlgoEditKind || line.source !== "algo"
+    || !(line.algoId?.trim() || line.algoClientOrderId?.trim())) {
+    throw new Error("Verify the strategy order identity and select its explicit price field before amending it.");
+  }
   const triggerPrice = line.editKind === "algo-trigger" ? normalizeChartPrice(edit.triggerPrice ?? edit.price, instrument) : undefined;
+  const yushangOrderPrice = edit.orderPrice === undefined ? line.orderPrice : edit.orderPrice;
   const orderPrice = line.editKind === "algo-trigger"
-    ? edit.orderPrice === null ? "-1" : normalizeChartPrice(edit.orderPrice ?? line.orderPrice ?? 0, instrument)
+    ? yushangOrderPrice === null ? "-1" : normalizeChartPrice(yushangOrderPrice ?? 0, instrument)
     : undefined;
   if (line.editKind === "algo-trigger" && (!triggerPrice || !orderPrice)) throw new Error("Trigger and execution prices must satisfy tickSz.");
   return amendOkxAlgoOrder({
@@ -138,7 +154,6 @@ export async function amendChartOrder(context: ChartTradeActionContext, edit: Ch
     instId,
     algoId: line.algoId,
     algoClOrdId: line.algoClientOrderId,
-    newSize: line.size ? normalizeChartSize(line.size, instrument) : undefined,
     newTriggerPx: triggerPrice,
     newOrdPx: orderPrice,
     newTpTriggerPx: line.editKind === "algo-tp" ? nextPrice : undefined,

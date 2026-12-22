@@ -601,10 +601,9 @@ pub(crate) struct AiAutomationOverview {
 
 /// Realised result attributed to one Profile over a trailing window.
 ///
-/// A run does not carry money: profit lands on fills. Fills reference the run
-/// that produced them via `agent_run_id`, so the Profile is reached through
-/// `ai_agent_runs`. Fees arrive already signed negative, so the net figure is
-/// `fill_pnl + fee` — the same convention the account performance page uses.
+/// A run does not carry money: uniquely attributed exchange fills reach the
+/// Profile through `ai_agent_runs`. Fees are signed (including rebates). If
+/// settlement or attribution is incomplete the verified subtotal is marked partial.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AiProfilePerformance {
@@ -613,6 +612,7 @@ pub(crate) struct AiProfilePerformance {
     pub fees_usdt: f64,
     pub fill_count: i64,
     pub window_days: i64,
+    pub yushang_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1659,6 +1659,16 @@ pub(crate) fn migrate_ai_automation(conn: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|err| err.to_string())?;
+    // Main DB migrations create the trade tables before this entry point;
+    // standalone automation unit fixtures may only create automation tables.
+    let yushang_has_trade_schema: bool = conn.query_row(
+        "SELECT COUNT(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('okx_fills','okx_orders','trade_execution_attempts')",
+        [], |yushang_row| yushang_row.get(0),
+    ).map_err(|yushang_error| yushang_error.to_string())?;
+    if yushang_has_trade_schema {
+        conn.execute_batch(include_str!("ai_automation/yushang_profile_schema.sql"))
+            .map_err(|yushang_error| yushang_error.to_string())?;
+    }
     Ok(())
 }
 
@@ -1720,46 +1730,19 @@ pub(crate) fn sync_ai_skill_versions(app: &tauri::AppHandle) -> Result<(), Strin
 /// review cycle while still describing current behaviour.
 const PROFILE_PERFORMANCE_WINDOW_DAYS: i64 = 30;
 
-/// Aggregates realised profit per Profile over the trailing window.
-///
-/// Only fills that name a run are counted: a manual trade on the same account
-/// is not this Profile's result. Rows with unparsable numbers contribute zero
-/// rather than poisoning the sum.
+mod yushang_profile_performance;
+
+/// Read a single database snapshot so reconciliation cannot change the rows
+/// between the monetary fill query and the per-episode coverage checks.
 fn load_profile_performance(
     conn: &Connection,
     window_days: i64,
 ) -> Result<Vec<AiProfilePerformance>, String> {
-    let since = now_ms() - window_days * 24 * 60 * 60 * 1000;
-    let mut statement = conn
-        .prepare(
-            "SELECT ar.profile_id,
-                    COALESCE(SUM(CAST(f.fill_pnl AS REAL)), 0.0) AS pnl,
-                    COALESCE(SUM(CAST(f.fee AS REAL)), 0.0) AS fee,
-                    COUNT(*) AS fills
-             FROM okx_fills f
-             JOIN ai_agent_runs ar ON ar.id = f.agent_run_id
-             WHERE f.agent_run_id IS NOT NULL
-               AND f.okx_ts >= ?1
-             GROUP BY ar.profile_id",
-        )
-        .map_err(|err| err.to_string())?;
-    let rows = statement
-        .query_map(params![since], |row| {
-            let pnl: f64 = row.get(1)?;
-            let fee: f64 = row.get(2)?;
-            Ok(AiProfilePerformance {
-                profile_id: row.get(0)?,
-                // Fees are stored negative, so adding them yields the net result.
-                net_pnl_usdt: pnl + fee,
-                fees_usdt: fee.abs(),
-                fill_count: row.get(3)?,
-                window_days,
-            })
-        })
-        .map_err(|err| err.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| err.to_string())?;
-    Ok(rows)
+    let yushang_tx = conn.unchecked_transaction().map_err(|yushang_error| yushang_error.to_string())?;
+    let yushang_rows = yushang_profile_performance::yushang_load_profile_performance(&yushang_tx, window_days, now_ms())
+        .map_err(|yushang_error| yushang_error.to_string())?;
+    yushang_tx.commit().map_err(|yushang_error| yushang_error.to_string())?;
+    Ok(yushang_rows)
 }
 
 fn load_automation_counts(conn: &Connection) -> Result<AiAutomationCounts, String> {
@@ -5765,10 +5748,7 @@ fn load_wake_condition(conn: &Connection, id: &str) -> Result<AiWakeConditionSum
 
 fn load_reviews(conn: &Connection, limit: i64) -> Result<Vec<AiTradeReviewSummary>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id,episode_id,status,summary,findings_json,suggestions_json,net_pnl,created_at,updated_at
-             FROM ai_trade_reviews ORDER BY created_at DESC LIMIT ?1",
-        )
+        .prepare(include_str!("ai_automation/yushang_profile_reviews.sql"))
         .map_err(|err| err.to_string())?;
     let rows = stmt
         .query_map(params![limit], |row| {
@@ -5781,7 +5761,9 @@ fn load_reviews(conn: &Connection, limit: i64) -> Result<Vec<AiTradeReviewSummar
                 summary: row.get(3)?,
                 findings: from_json_or_default(&findings),
                 suggestions: from_json_or_default(&suggestions),
-                net_pnl: row.get(6)?,
+                net_pnl: row.get::<_, Option<String>>(6)?.filter(|yushang_value| {
+                    yushang_profile_performance::yushang_finite(Some(yushang_value)).is_some()
+                }),
                 created_at: row.get(7)?,
                 updated_at: row.get(8)?,
             })
@@ -9694,7 +9676,7 @@ pub(crate) fn enqueue_closed_episode_reviews(
                     occurred_at: close_time.unwrap_or(now),
                     ..Default::default()
                 },
-                json!({ "reviewId": review_id }),
+                json!({ "reviewId": review_id, "environment": environment }),
             );
             created += 1;
         }
@@ -9920,7 +9902,7 @@ async fn start_fastlane_collector(
         log_fastlane_blocked_once(std::slice::from_ref(&profile.id));
         return false;
     }
-    let instrument = match crate::trade_support::fetch_instrument(app, inst_id).await {
+    let instrument = match crate::trade_support::yushang_trade_instrument(app, inst_id, &profile.environment).await {
         Ok(instrument) => fastlane_instrument_from_okx(&instrument),
         Err(error) => {
             eprintln!(
@@ -13896,9 +13878,14 @@ fn load_review_evidence(app: &tauri::AppHandle, episode_id: &str) -> Result<Valu
     let episode = conn
         .query_row(
             "SELECT account_id,environment,inst_id,episode_side,status,primary_origin,strategy_id,
-             open_time,close_time,open_qty,max_qty,closed_qty,avg_open_px,avg_close_px,realized_pnl,
+             open_time,close_time,open_qty,max_qty,closed_qty,avg_open_px,avg_close_px,
+             CASE WHEN exchange_pos_id IS NOT NULL THEN (
+                SELECT h.pnl FROM okx_position_history h WHERE h.account_id=e.account_id
+                   AND h.environment=e.environment AND h.inst_id=e.inst_id AND h.pos_id=e.exchange_pos_id
+                   AND h.okx_utime=e.close_time
+             ) ELSE realized_pnl END,
              fees,funding_fee,liq_penalty,net_pnl,initial_lever,final_lever
-             FROM position_episodes WHERE id=?1",
+             FROM position_episodes e WHERE id=?1",
             params![episode_id],
             |row| {
                 Ok(json!({
@@ -14801,18 +14788,18 @@ mod tests {
     #[test]
     fn profile_performance_attributes_only_this_profile_s_fills() {
         let conn = Connection::open_in_memory().expect("database");
+        crate::migrate_database(&conn).expect("trade schema");
+        migrate_ai_automation(&conn).expect("automation schema");
         conn.execute_batch(
-            "CREATE TABLE ai_agent_runs(id TEXT PRIMARY KEY, profile_id TEXT NOT NULL);
-             CREATE TABLE okx_fills(
-               bill_id TEXT PRIMARY KEY, fill_pnl TEXT, fee TEXT,
-               agent_run_id TEXT, okx_ts INTEGER NOT NULL);
-             INSERT INTO ai_agent_runs(id, profile_id) VALUES('run-a','profile-a'),('run-b','profile-b');",
-        )
-        .expect("schema");
+            "INSERT INTO ai_agent_runs(id,profile_id,trigger_type,status,started_at,created_at,updated_at)
+             VALUES('run-a','profile-a','schedule','completed',0,0,0),('run-b','profile-b','schedule','completed',0,0,0);",
+        ).expect("runs");
         let now = now_ms();
         let insert = |bill: &str, pnl: &str, fee: &str, run: Option<&str>, ts: i64| {
             conn.execute(
-                "INSERT INTO okx_fills(bill_id, fill_pnl, fee, agent_run_id, okx_ts) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO okx_fills(account_id,environment,inst_id,inst_type,sub_type,fee_ccy,raw_json,synced_at,
+                   bill_id,fill_pnl,fee,agent_run_id,okx_ts)
+                 VALUES('placeholder-account','demo','BTC-USDT-SWAP','SWAP','5','USDT','{}',?5,?1,?2,?3,?4,?5)",
                 params![bill, pnl, fee, run, ts],
             )
             .expect("insert fill");
@@ -14847,12 +14834,13 @@ mod tests {
             a.net_pnl_usdt
         );
         assert!(
-            (a.fees_usdt - 0.3).abs() < 1e-9,
+            (a.fees_usdt + 0.3).abs() < 1e-9,
             "fees were {}",
             a.fees_usdt
         );
         assert_eq!(a.fill_count, 2, "the out-of-window fill must be excluded");
         assert_eq!(a.window_days, 7);
+        assert!(!a.yushang_pending);
 
         let b = of("profile-b");
         assert!(
@@ -14861,6 +14849,7 @@ mod tests {
             b.net_pnl_usdt
         );
         assert_eq!(b.fill_count, 1);
+        assert!(!b.yushang_pending);
 
         // The unattributed fill must not create a phantom Profile.
         assert_eq!(

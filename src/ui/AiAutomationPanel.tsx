@@ -1070,8 +1070,11 @@ function ProfileCard({
     : enabledAgentNames.length === 0
       ? t("automation:profileCardCollaborationEnabledEmpty")
       : t("automation:profileCardAgents", { count: enabledAgentNames.length, names: enabledAgentNames.join("、") });
-  // Profile 卡已实现盈亏跳动：无成交数据时以 "--" 占位，netPnlUsdt 变化按数值升降定方向。
-  const pnlBump = useBump(performance && performance.fillCount > 0 ? performance.netPnlUsdt : "--");
+  const yushangPnl = performance && typeof performance.yushangPending === "boolean" && performance.fillCount > 0 && Number.isFinite(performance.netPnlUsdt)
+    ? performance.netPnlUsdt : null;
+  const yushangPending = Boolean(performance && (performance.yushangPending || (yushangPnl === null && performance.fillCount > 0)));
+  const yushangPendingDetail = automationText("yushangProfilePendingDetail", "Fills, settlement, or order attribution are incomplete.", "成交、结算或委托归因尚未核对完整。");
+  const pnlBump = useBump(yushangPnl ?? "--");
 
   return (
     <article className={clsx("automation-profile-card", `is-${state}`, focused && "is-focused")} data-profile-id={profile.id}>
@@ -1124,14 +1127,20 @@ function ProfileCard({
       <div className="automation-profile-card__recent">
         <span>{t("automation:profileCardRecent")}</span>
         <span className="automation-profile-card__recent-values">
-          {/* Net result leads; red is a gain and green a loss, as everywhere else. */}
-          {performance && performance.fillCount > 0 ? (
-            <strong className={clsx("automation-profile-card__pnl", performance.netPnlUsdt >= 0 ? "is-gain" : "is-loss", pnlBump.className)} onAnimationEnd={pnlBump.onAnimationEnd}>
-              {formatSignedUsdtAmount(performance.netPnlUsdt)}
+          {yushangPnl !== null ? (
+            <strong className={clsx("automation-profile-card__pnl", yushangPnl >= 0 ? "is-gain" : "is-loss", pnlBump.className)} onAnimationEnd={pnlBump.onAnimationEnd}>
+              {formatSignedUsdtAmount(yushangPnl)}
             </strong>
-          ) : (
+          ) : !yushangPending ? (
             <strong className="automation-profile-card__pnl is-muted">--</strong>
-          )}
+          ) : null}
+          {yushangPending ? (
+            <em className="is-muted" title={yushangPendingDetail}>
+              {yushangPnl === null
+                ? automationText("yushangProfilePending", "Pending reconciliation", "待结算／核对")
+                : automationText("yushangProfilePartial", "Partial · pending", "部分已结算 · 待核对")}
+            </em>
+          ) : null}
           {recentRuns && recentRuns.runs > 0 ? (
             <em>
               {t("automation:profileCardRuns", { count: recentRuns.runs })}
@@ -4135,7 +4144,9 @@ function WakeConditionsView({
 function reviewPnlNumber(value: AiAutomationReview["netPnl"]) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value !== "string") return null;
-  const parsed = Number(value.replace(/[^\d.+-]/g, ""));
+  const yushangText = value.trim();
+  if (!yushangText) return null;
+  const parsed = Number(yushangText);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
@@ -4279,12 +4290,13 @@ function EpisodeReviewsView({ items, focusId }: { items: AiAutomationReview[]; f
     return () => {
       cancelled = true;
     };
-  }, [selected?.episodeId]);
+  }, [selected?.episodeId, selected?.netPnl]);
   if (!selected) return <SectionState icon={<ClipboardCheck size={22} />} title={automationText("positionReviewEmpty", "No automated position reviews", "暂无自动复盘")} detail={automationText("positionReviewEmptyDetail", "Evidence, findings, and improvements appear after a position episode closes and its review is generated.", "持仓 Episode 完结并生成复盘后，会显示证据、发现和改进建议。")} />;
   const completedCount = items.filter((item) => item.status === "completed").length;
   const profitCount = items.filter((item) => (reviewPnlNumber(item.netPnl) ?? 0) > 0).length;
   const lossCount = items.filter((item) => (reviewPnlNumber(item.netPnl) ?? 0) < 0).length;
   const totalPnl = items.reduce((total, item) => total + (reviewPnlNumber(item.netPnl) ?? 0), 0);
+  const yushangTotalKnown = items.every((item) => reviewPnlNumber(item.netPnl) !== null);
   const latestUpdate = Math.max(...items.map((item) => item.updatedAt || item.createdAt || 0));
   const selectedPnl = reviewPnlNumber(detail?.episode.netPnl ?? selected.netPnl);
   const selectedTone = selectedPnl === null ? "neutral" : selectedPnl >= 0 ? "profit" : "loss";
@@ -4299,7 +4311,7 @@ function EpisodeReviewsView({ items, focusId }: { items: AiAutomationReview[]; f
           <span><b>{items.length}</b>{automationText("reviewedPositions", "Reviewed positions", "复盘仓位")}</span>
           <span className="profit"><b>{profitCount}</b>{automationText("profitable", "Profitable", "盈利")}</span>
           <span className="loss"><b>{lossCount}</b>{automationText("lossMaking", "Loss-making", "亏损")}</span>
-          <span className={clsx(totalPnl >= 0 ? "profit" : "loss")}><b>{formatSignedNumber(totalPnl)} USDT</b>{automationText("netPnl", "Net PnL", "净收益")}</span>
+          <span className={yushangTotalKnown ? (totalPnl >= 0 ? "profit" : "loss") : undefined}><b>{yushangTotalKnown ? `${formatSignedNumber(totalPnl)} USDT` : "--"}</b>{automationText("netPnl", "Net PnL", "净收益")}</span>
           <span><b>{completedCount}</b>{automationText("completed", "Completed", "已完成")}</span>
           <span><b>{formatDateTime(latestUpdate)}</b>{automationText("lastUpdated", "Last updated", "最近更新")}</span>
         </div>
@@ -4737,22 +4749,23 @@ function ReviewDetailTabContent({
 }
 
 function ReviewAttribution({ pnl, detail, compact = true }: { pnl: number | null; detail: AiAutomationReviewDetail | null; compact?: boolean }) {
-  const total = parseNumericText(detail?.episode.netPnl) ?? pnl ?? 0;
-  const fees = parseNumericText(detail?.episode.fees) ?? 0;
-  const funding = parseNumericText(detail?.episode.fundingFee) ?? 0;
-  const realized = parseNumericText(detail?.episode.realizedPnl) ?? total - fees - funding;
+  const total = reviewPnlNumber(detail?.episode.netPnl) ?? pnl;
+  const fees = reviewPnlNumber(detail?.episode.fees);
+  const funding = reviewPnlNumber(detail?.episode.fundingFee);
+  const realized = reviewPnlNumber(detail?.episode.realizedPnl);
   const rows = [
     { label: automationText("realizedPnl", "Realized PnL", "已实现盈亏"), value: realized },
     { label: automationText("fees", "Fees", "手续费"), value: fees },
     { label: automationText("fundingFee", "Funding fee", "资金费"), value: funding },
-    { label: automationText("liquidationPenalty", "Liquidation penalty", "强平罚金"), value: parseNumericText(detail?.episode.liqPenalty) ?? 0 },
+    { label: automationText("liquidationPenalty", "Liquidation penalty", "强平罚金"), value: reviewPnlNumber(detail?.episode.liqPenalty) },
     { label: automationText("final", "Final", "最终"), value: total }
   ];
-  const maxAbs = Math.max(1, ...rows.map((item) => Math.abs(item.value)));
+  const maxAbs = Math.max(1, ...rows.map((item) => Math.abs(item.value ?? 0)));
   return (
     <div className={clsx("automation-review-attribution", !compact && "expanded")}>
       <strong>{automationText("reviewPnlAttribution", "PnL attribution", "盈亏归因")}</strong>
       {rows.map((item) => {
+        if (item.value === null) return <div className="automation-review-waterfall-row" key={item.label}><span>{item.label}</span><i /><b>--</b></div>;
         const width = Math.max(4, Math.round((Math.abs(item.value) / maxAbs) * 160));
         const tone = item.value >= 0 ? "profit" : "loss";
         return (
@@ -5236,6 +5249,8 @@ function AiAutomationPanelComponent({
   const appliedSummaryRequestIdRef = useRef(0);
   const sectionLoadPromisesRef = useRef(new Map<AiAutomationSectionTab, Promise<void>>());
   const runSectionRefreshTimerRef = useRef<number | null>(null);
+  const yushangOverviewInFlight = useRef(false);
+  const yushangOverviewStartedAt = useRef(0);
 
   const applySummaryResponse = useCallback((requestId: number, rawSummary: AiAutomationSummary) => {
     if (requestId < appliedSummaryRequestIdRef.current) return null;
@@ -5385,6 +5400,7 @@ function AiAutomationPanelComponent({
       return;
     }
     const requestId = ++summaryRequestIdRef.current;
+    yushangOverviewStartedAt.current = Date.now();
     setLoading(true);
     setError(null);
     try {
@@ -5430,6 +5446,43 @@ function AiAutomationPanelComponent({
     else if (initialTab !== "profiles") void loadSection(initialTab);
   }, [initialTab, loadAgentLibrary, loadSection]);
 
+  // Fills and bills can arrive independently of completed AI runs. Re-read only
+  // while the surface is visible, at a fixed rate rather than from order events.
+  // This path never reloads config, replaces an editor draft or changes selection.
+  useEffect(() => {
+    if (!isTauriRuntime() || (activeTab !== "profiles" && activeTab !== "reviews")) return;
+    const yushangIntervalMs = 30_000;
+    let yushangCancelled = false;
+    const yushangTick = async () => {
+      if (document.visibilityState !== "visible") return;
+      if (activeTab === "reviews") {
+        await loadSection("reviews", true, true);
+        return;
+      }
+      if (yushangOverviewInFlight.current || Date.now() - yushangOverviewStartedAt.current < yushangIntervalMs) return;
+      yushangOverviewInFlight.current = true;
+      yushangOverviewStartedAt.current = Date.now();
+      const yushangRequestId = summaryRequestIdRef.current;
+      try {
+        const yushangOverview = await invokeDesktop<AiAutomationOverview>("ai_automation_overview");
+        if (!yushangOverview || yushangCancelled || yushangRequestId !== summaryRequestIdRef.current) return;
+        const yushangPerformance = yushangOverview.profilePerformance ?? [];
+        if (automationOverviewCache) automationOverviewCache = { ...automationOverviewCache, profilePerformance: yushangPerformance };
+        setSummary((yushangCurrent) => yushangCurrent ? { ...yushangCurrent, profilePerformance: yushangPerformance } : yushangCurrent);
+      } catch (yushangError) {
+        logger.warn("ai automation profile performance refresh failed", { error: yushangError instanceof Error ? yushangError.message : String(yushangError) });
+      } finally {
+        yushangOverviewInFlight.current = false;
+      }
+    };
+    if (activeTab === "profiles") void yushangTick();
+    const yushangTimer = window.setInterval(() => void yushangTick(), yushangIntervalMs);
+    return () => {
+      yushangCancelled = true;
+      window.clearInterval(yushangTimer);
+    };
+  }, [activeTab, loadSection]);
+
   // 通知（成绩单提醒、挂单到期）带着 Profile id 跳到「交易员」工作区的成绩单。
   useEffect(() => {
     if (initialTab === "scorecard") setTraderFocus({ view: "scorecard", profileId: focusId ?? null, nonce: Date.now() });
@@ -5452,7 +5505,7 @@ function AiAutomationPanelComponent({
         return;
       }
       if (event.type === "reviewCreated") {
-        void loadSection("reviews", true);
+        automationSectionCache.delete("reviews");
         return;
       }
       if (event.type === "suggestionCreated") {
@@ -6052,8 +6105,7 @@ function AiAutomationPanelComponent({
     return stats;
   }, [loadedSections, summary?.runs]);
 
-  // Realised 7-day result per Profile, supplied with the overview so the grid has
-  // it on first paint. Absent means "not reported", which renders as no claim.
+  // Trailing 30-day result per Profile. Missing, pending and settled are distinct.
   const profilePerformance = useMemo(() => {
     const map = new Map<string, AiProfilePerformance>();
     for (const row of summary?.profilePerformance ?? []) map.set(row.profileId, row);

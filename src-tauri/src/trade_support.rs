@@ -1,5 +1,99 @@
 use super::*;
 
+// OKX paper trading has its own instIdCode and tick sizes. Never merge paper
+// metadata into the market directory or fall back to the production ID.
+type YushangDemoSlot = Arc<AsyncMutex<Option<(Instant, OkxInstrument)>>>;
+static YUSHANG_DEMO_SLOTS: OnceLock<Mutex<HashMap<String, YushangDemoSlot>>> = OnceLock::new();
+const YUSHANG_DEMO_TTL: Duration = Duration::from_secs(900);
+
+fn yushang_demo_rule(
+    yushang_inst: &str,
+    mut yushang_rows: Vec<OkxInstrument>,
+) -> Result<OkxInstrument, String> {
+    if yushang_rows.len() != 1 {
+        return Err(format!("模拟盘未返回唯一合约规则：{yushang_inst}"));
+    }
+    let yushang_row = yushang_rows.pop().ok_or("模拟盘合约规则为空")?;
+    if yushang_row.inst_id != yushang_inst
+        || yushang_row.inst_type != "SWAP"
+        || !yushang_row
+            .inst_id_code
+            .parse::<i64>()
+            .is_ok_and(|yushang_id| yushang_id > 0)
+        || [
+            &yushang_row.tick_sz,
+            &yushang_row.lot_sz,
+            &yushang_row.min_sz,
+            &yushang_row.ct_val,
+        ]
+        .iter()
+        .any(|yushang_sz| !parse_optional_f64(yushang_sz).is_some_and(|yushang_n| yushang_n > 0.0))
+    {
+        return Err(format!("模拟盘合约编号或数量规则不匹配：{yushang_inst}"));
+    }
+    Ok(yushang_row)
+}
+
+async fn yushang_demo_rule_cached(yushang_inst: &str) -> Result<OkxInstrument, String> {
+    if yushang_inst.len() > 64
+        || !yushang_inst.ends_with("-SWAP")
+        || !yushang_inst
+            .bytes()
+            .all(|yushang_b| yushang_b.is_ascii_alphanumeric() || yushang_b == b'-')
+    {
+        return Err("模拟盘合约名称无效".into());
+    }
+    let yushang_slot = {
+        let mut yushang_cache = YUSHANG_DEMO_SLOTS
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| "模拟盘合约缓存不可用")?;
+        if yushang_cache.len() >= 512 && !yushang_cache.contains_key(yushang_inst) {
+            yushang_cache.retain(|_, yushang_ref| Arc::strong_count(yushang_ref) > 1);
+        }
+        yushang_cache
+            .entry(yushang_inst.to_owned())
+            .or_default()
+            .clone()
+    };
+    let mut yushang_latest = yushang_slot.lock().await;
+    if let Some((yushang_then, yushang_rule)) = yushang_latest.as_ref() {
+        if yushang_then.elapsed() < YUSHANG_DEMO_TTL {
+            return Ok(yushang_rule.clone());
+        }
+    }
+    let yushang_path = format!(
+        "/api/v5/public/instruments?instType=SWAP&instId={}",
+        url_encode(yushang_inst)
+    );
+    let yushang_spec = yushang_public_get::<OkxInstrument>(&yushang_path, true).await?;
+    let yushang_rule = yushang_demo_rule(yushang_inst, yushang_spec.data)?;
+    *yushang_latest = Some((Instant::now(), yushang_rule.clone()));
+    Ok(yushang_rule)
+}
+
+pub(crate) async fn yushang_trade_instrument(
+    yushang_app: &tauri::AppHandle,
+    yushang_inst: &str,
+    yushang_environment: &str,
+) -> Result<OkxInstrument, String> {
+    if normalize_environment(yushang_environment) == "demo" {
+        yushang_demo_rule_cached(yushang_inst).await
+    } else if yushang_environment.eq_ignore_ascii_case("live") {
+        fetch_instrument(yushang_app, yushang_inst).await
+    } else {
+        Err("未知交易环境，未加载合约规则".into())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn yushang_demo_instrument(
+    yushang_inst_id: String,
+) -> Result<OkxInstrumentSummary, String> {
+    let yushang_rule = yushang_demo_rule_cached(&yushang_inst_id).await?;
+    Ok(instrument_summary_from(yushang_rule, None, false, now_ms()))
+}
+
 pub(crate) async fn fetch_instrument(
     app: &tauri::AppHandle,
     inst_id: &str,
@@ -20,9 +114,14 @@ pub(crate) async fn ensure_instruments_cached(
 ) -> Result<Vec<OkxInstrument>, String> {
     let mut result = Vec::new();
     let mut missing = Vec::new();
+    let mut yushang_cache: HashMap<_, _> = load_market_assets_summary(app)?
+        .into_iter()
+        .flat_map(|yushang_summary| yushang_summary.instruments)
+        .map(|yushang_item| (yushang_item.inst_id.to_ascii_uppercase(), yushang_item))
+        .collect();
     for inst_id in normalize_instrument_ids(inst_ids) {
-        match load_cached_instrument(app, &inst_id)? {
-            Some(instrument) => result.push(instrument),
+        match yushang_cache.remove(&inst_id) {
+            Some(instrument) => result.push(instrument_from_summary(instrument)),
             None => missing.push(inst_id),
         }
     }
@@ -266,6 +365,36 @@ pub(crate) async fn ensure_trade_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yushang_demo_rule_accepts_only_the_requested_instrument() {
+        let yushang_id = "BTC-USDT-SWAP";
+        let yushang_input = json!({"instId":yushang_id,"instType":"SWAP","instIdCode":2021032601102993_i64,"tickSz":"0.01","lotSz":"0.01","minSz":"0.01","ctVal":"0.01"});
+        let yushang_ok: OkxInstrument = serde_json::from_value(yushang_input.clone()).unwrap();
+        let yushang_valid = yushang_demo_rule(yushang_id, vec![yushang_ok.clone()]).unwrap();
+        assert_eq!(yushang_valid.inst_id_code, "2021032601102993");
+        assert_eq!(yushang_valid.tick_sz, "0.01");
+        assert!(yushang_demo_rule(yushang_id, vec![]).is_err());
+        assert!(yushang_demo_rule(yushang_id, vec![yushang_ok.clone(), yushang_ok]).is_err());
+        for (yushang_field, yushang_val) in [
+            ("instId", "OTHER-USDT-SWAP"),
+            ("instIdCode", ""),
+            ("instIdCode", "-1"),
+            ("instType", "SPOT"),
+            ("tickSz", "0"),
+            ("lotSz", "NaN"),
+            ("minSz", "-1"),
+            ("ctVal", "0"),
+        ] {
+            let mut yushang_bad = yushang_input.clone();
+            yushang_bad[yushang_field] = json!(yushang_val);
+            assert!(yushang_demo_rule(
+                yushang_id,
+                vec![serde_json::from_value(yushang_bad).unwrap()]
+            )
+            .is_err());
+        }
+    }
 
     fn fractional_btc_swap() -> OkxInstrumentSummary {
         OkxInstrumentSummary {

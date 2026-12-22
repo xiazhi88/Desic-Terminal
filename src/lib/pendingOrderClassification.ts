@@ -9,11 +9,38 @@ const ALGO_ORDER_TYPES = new Set([
   "twap"
 ]);
 
+export function yushangIsAttachedOrderId(yushangId?: string): boolean {
+  return /^dtatt/i.test(yushangId?.trim() ?? "");
+}
+
 export function isOrdinaryPendingOrder(
-  order: Pick<OkxPendingOrder, "isAlgo" | "algoId" | "algoClOrdId" | "ordType">
+  order: Pick<OkxPendingOrder, "isAlgo" | "algoId" | "algoClOrdId" | "ordType"> & Partial<Pick<OkxPendingOrder, "ordId" | "clOrdId">>
 ): boolean {
-  if (order.isAlgo || order.algoId || order.algoClOrdId) return false;
+  if (order.isAlgo || order.algoId?.trim() || order.algoClOrdId?.trim()
+    || yushangIsAttachedOrderId(order.ordId) || yushangIsAttachedOrderId(order.clOrdId)) return false;
   return !ALGO_ORDER_TYPES.has(String(order.ordType ?? "").trim().toLowerCase());
+}
+
+export function yushangIsPriceAmendablePendingOrder(yushangOrder: OkxPendingOrder): boolean {
+  return isOrdinaryPendingOrder(yushangOrder)
+    && ["limit", "post_only", "ioc", "fok", "optimal_limit_ioc", "mmp", "mmp_and_post_only"]
+      .includes(yushangOrder.ordType.trim().toLowerCase())
+    && ["live", "partially_filled"].includes(yushangOrder.state.trim().toLowerCase())
+    && Number.isFinite(Number(yushangOrder.px)) && Number(yushangOrder.px) > 0;
+}
+
+export function yushangHasExplicitSnapshotAlgo(yushangOrder: OkxPendingOrder): boolean {
+  return (yushangOrder.isAlgo === true || ALGO_ORDER_TYPES.has(yushangOrder.ordType.trim().toLowerCase()))
+    && Boolean(yushangOrder.algoId?.trim() || yushangOrder.algoClOrdId?.trim());
+}
+
+export function yushangSamePendingAlgo(
+  yushangLeft: Pick<OkxAlgoOrder, "instId"> & Partial<Pick<OkxAlgoOrder, "algoId" | "algoClOrdId">>,
+  yushangRight: Pick<OkxAlgoOrder, "instId"> & Partial<Pick<OkxAlgoOrder, "algoId" | "algoClOrdId">>,
+): boolean {
+  return yushangLeft.instId === yushangRight.instId
+    && Boolean((yushangLeft.algoId?.trim() && yushangLeft.algoId.trim() === yushangRight.algoId?.trim())
+      || (yushangLeft.algoClOrdId?.trim() && yushangLeft.algoClOrdId.trim() === yushangRight.algoClOrdId?.trim()));
 }
 
 function pendingOrderToAlgoOrder(
@@ -26,8 +53,8 @@ function pendingOrderToAlgoOrder(
     environment,
     instId: order.instId,
     instType: order.instType ?? "SWAP",
-    algoId: order.algoId || order.ordId,
-    algoClOrdId: order.algoClOrdId || order.clOrdId,
+    algoId: order.algoId?.trim() || "",
+    algoClOrdId: order.algoClOrdId?.trim() || "",
     ordId: order.ordId,
     clOrdId: order.clOrdId,
     side: order.side,
@@ -40,7 +67,7 @@ function pendingOrderToAlgoOrder(
     actualSz: order.accFillSz,
     triggerPx: order.triggerPx ?? "",
     triggerPxType: order.triggerPxType ?? "",
-    ordPx: order.ordPx ?? order.px,
+    ordPx: order.ordPx ?? "",
     tpTriggerPx: order.tpTriggerPx ?? "",
     tpTriggerPxType: order.tpTriggerPxType ?? "",
     tpOrdPx: order.tpOrdPx ?? "",
@@ -112,7 +139,8 @@ export function mergePendingAlgoOrders(
 ): OkxAlgoOrder[] {
   const merged = new Map<string, OkxAlgoOrder>();
   for (const order of snapshotOrders) {
-    if (isOrdinaryPendingOrder(order)) continue;
+    if (!yushangHasExplicitSnapshotAlgo(order)
+      || apiOrders.some((yushangOrder) => yushangSamePendingAlgo(order, yushangOrder))) continue;
     const normalized = pendingOrderToAlgoOrder(order, accountId, environment);
     const identity = algoOrderIdentity(normalized);
     if (identity) merged.set(identity, normalized);
